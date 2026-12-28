@@ -1750,8 +1750,12 @@ int Element::scrollLeft()
     document->updateLayoutIgnorePendingStylesheets({ LayoutOptions::TreatContentVisibilityHiddenAsVisible, LayoutOptions::TreatContentVisibilityAutoAsVisible }, this);
 
     if (document->scrollingElement() == this) {
-        if (RefPtr frame = documentFrameWithNonNullView())
-            return adjustContentsScrollPositionOrSizeForZoom(protect(frame->view())->contentsScrollPosition().x(), *frame);
+        if (RefPtr frame = documentFrameWithNonNullView()) {
+            RefPtr view = frame->view();
+            if (view->scriptsUseLayoutViewport())
+                return view->layoutViewportScrollPositionInCSSUnits().x();
+            return adjustContentsScrollPositionOrSizeForZoom(view->contentsScrollPosition().x(), *frame);
+        }
         return 0;
     }
 
@@ -1766,8 +1770,12 @@ int Element::scrollTop()
     document->updateLayoutIgnorePendingStylesheets({ LayoutOptions::TreatContentVisibilityHiddenAsVisible, LayoutOptions::TreatContentVisibilityAutoAsVisible }, this);
 
     if (document->scrollingElement() == this) {
-        if (RefPtr frame = documentFrameWithNonNullView())
-            return adjustContentsScrollPositionOrSizeForZoom(protect(frame->view())->contentsScrollPosition().y(), *frame);
+        if (RefPtr frame = documentFrameWithNonNullView()) {
+            RefPtr view = frame->view();
+            if (view->scriptsUseLayoutViewport())
+                return view->layoutViewportScrollPositionInCSSUnits().y();
+            return adjustContentsScrollPositionOrSizeForZoom(view->contentsScrollPosition().y(), *frame);
+        }
         return 0;
     }
 
@@ -1790,6 +1798,10 @@ void Element::setScrollLeft(int newLeft)
 
     if (document->scrollingElement() == this) {
         if (RefPtr frame = documentFrameWithNonNullView()) {
+            if (RefPtr view = frame->view(); view->scriptsUseLayoutViewport()) {
+                view->setLayoutViewportScrollPositionInCSSUnits(FloatPoint(newLeft, view->layoutViewportScrollPositionInCSSUnits().y()), options);
+                return;
+            }
             IntPoint position(clampTo<int>(newLeft * frame->pageZoomFactor() * frame->frameScaleFactor()), protect(frame->view())->scrollY());
             protect(frame->view())->setScrollPosition(position, options);
         }
@@ -1818,6 +1830,10 @@ void Element::setScrollTop(int newTop)
 
     if (document->scrollingElement() == this) {
         if (RefPtr frame = documentFrameWithNonNullView()) {
+            if (RefPtr view = frame->view(); view->scriptsUseLayoutViewport()) {
+                view->setLayoutViewportScrollPositionInCSSUnits(FloatPoint(view->layoutViewportScrollPositionInCSSUnits().x(), newTop), options);
+                return;
+            }
             IntPoint position(protect(frame->view())->scrollX(), clampTo<int>(newTop * frame->pageZoomFactor() * frame->frameScaleFactor()));
             protect(frame->view())->setScrollPosition(position, options);
         }

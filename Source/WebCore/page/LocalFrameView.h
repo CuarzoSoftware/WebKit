@@ -550,6 +550,15 @@ public:
     FloatRect absoluteToClientRect(FloatRect, std::optional<float> usedZoom = { }) const;
 
     FloatSize documentToClientOffset() const;
+
+    // The page is zoomed by pinching, and its scripts aren't told (other than with the visual viewport): sizes, positions and
+    // scrolling are the ones of the layout viewport.
+    bool scriptsUseLayoutViewport() const;
+    IntPoint layoutViewportScrollPositionInCSSUnits() const;
+    // While the scale of the page and its scroll position change, one after the other: in between, the layout viewport would be
+    // moved to contain what would be seen then, and what's fixed to it with it.
+    void setLayoutViewportLocked(bool);
+    void setLayoutViewportScrollPositionInCSSUnits(FloatPoint, const ScrollPositionChangeOptions&);
     WEBCORE_EXPORT FloatRect documentToClientRect(FloatRect) const;
     FloatPoint documentToClientPoint(FloatPoint) const;
     DoublePoint documentToClientPoint(DoublePoint) const;
@@ -1036,6 +1045,8 @@ private:
     IntRect* m_cachedWindowClipRect { nullptr };
 
     LayoutPoint m_layoutViewportOrigin;
+    IntPoint m_scrollEventOrigin; // Of the layout viewport, when scrolling was last told to the scripts
+    bool m_layoutViewportLocked { false };
     std::optional<LayoutRect> m_layoutViewportOverrideRect;
     std::optional<LayoutRect> m_visualViewportOverrideRect; // Used when the iOS keyboard is showing.
 

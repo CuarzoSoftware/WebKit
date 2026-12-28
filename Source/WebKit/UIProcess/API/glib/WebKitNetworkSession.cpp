@@ -36,15 +36,18 @@
 #include "WebKitWebViewPrivate.h"
 #include "WebKitWebsiteDataManagerPrivate.h"
 #include "WebPageProxy.h"
+#include "WebPushMessage.h"
 #include "WebProcessPool.h"
 #include "WebsiteDataStoreClient.h"
 #include <glib/gi18n-lib.h>
 #include <pal/HysteresisActivity.h>
 #include <wtf/HashSet.h>
 #include <wtf/glib/GRefPtr.h>
+#include <wtf/glib/GSpanExtras.h>
 #include <wtf/glib/GUniquePtr.h>
 #include <wtf/glib/GWeakPtr.h>
 #include <wtf/glib/WTFGType.h>
+#include <wtf/text/Base64.h>
 
 using namespace WebKit;
 
@@ -75,6 +78,9 @@ static std::array<GParamSpec*, N_PROPERTIES> sObjProperties;
 enum {
     DOWNLOAD_STARTED,
     OPEN_WINDOW,
+#if PLATFORM(WPE)
+    PUSH_REQUEST,
+#endif
 
     LAST_SIGNAL
 };
@@ -136,6 +142,163 @@ static void webkitNetworkSessionSetProperty(GObject* object, guint propID, const
     }
 }
 
+#if PLATFORM(WPE)
+/**
+ * WebKitPushRequest:
+ *
+ * What a site asks to the push service: a subscription, to end it or which one it has.
+ *
+ * The app is the push service, it gets them with #WebKitNetworkSession::push-request. Keep
+ * a reference to reply later. If it's released without a reply, the request fails.
+ */
+struct _WebKitPushRequest {
+    using Subscription = std::optional<WebCore::PushSubscriptionData>;
+    using Reply = CompletionHandler<void(Expected<Subscription, WebCore::ExceptionData>&&)>;
+
+    _WebKitPushRequest(WebKitPushRequestType type, const URL& scope, Vector<uint8_t>&& serverKey, Reply&& reply)
+        : type(type)
+        , scope(scope.string().utf8())
+        , serverKey(WTF::move(serverKey))
+        , serverKeyString(base64URLEncodeToString(this->serverKey.span()).utf8())
+        , reply(WTF::move(reply))
+    {
+    }
+
+    ~_WebKitPushRequest()
+    {
+        if (reply)
+            reply(makeUnexpected(WebCore::ExceptionData { WebCore::ExceptionCode::AbortError, "The push service isn't available"_s }));
+    }
+
+    WebKitPushRequestType type;
+    CString scope;
+    Vector<uint8_t> serverKey;
+    CString serverKeyString;
+    Reply reply;
+    int referenceCount { 1 };
+};
+
+G_DEFINE_BOXED_TYPE(WebKitPushRequest, webkit_push_request, webkit_push_request_ref, webkit_push_request_unref)
+
+/**
+ * webkit_push_request_ref:
+ * @request: a #WebKitPushRequest
+ *
+ * Atomically increments the reference count of @request by one.
+ *
+ * Returns: The passed #WebKitPushRequest
+ */
+WebKitPushRequest* webkit_push_request_ref(WebKitPushRequest* request)
+{
+    g_return_val_if_fail(request, nullptr);
+
+    g_atomic_int_inc(&request->referenceCount);
+    return request;
+}
+
+/**
+ * webkit_push_request_unref:
+ * @request: a #WebKitPushRequest
+ *
+ * Atomically decrements the reference count of @request by one. If it drops to 0, it's freed.
+ */
+void webkit_push_request_unref(WebKitPushRequest* request)
+{
+    g_return_if_fail(request);
+
+    if (g_atomic_int_dec_and_test(&request->referenceCount)) {
+        request->~WebKitPushRequest();
+        fastFree(request);
+    }
+}
+
+/**
+ * webkit_push_request_get_request_type:
+ * @request: a #WebKitPushRequest
+ *
+ * Returns: what's asked
+ */
+WebKitPushRequestType webkit_push_request_get_request_type(WebKitPushRequest* request)
+{
+    g_return_val_if_fail(request, WEBKIT_PUSH_REQUEST_GET_SUBSCRIPTION);
+
+    return request->type;
+}
+
+/**
+ * webkit_push_request_get_scope:
+ * @request: a #WebKitPushRequest
+ *
+ * Returns: the address of the scope of the service worker. There's one subscription for each.
+ */
+const char* webkit_push_request_get_scope(WebKitPushRequest* request)
+{
+    g_return_val_if_fail(request, nullptr);
+
+    return request->scope.data();
+}
+
+/**
+ * webkit_push_request_get_application_server_key:
+ * @request: a #WebKitPushRequest of type %WEBKIT_PUSH_REQUEST_SUBSCRIBE
+ *
+ * Returns: the public key (base64url) of the server that's going to send the messages
+ */
+const char* webkit_push_request_get_application_server_key(WebKitPushRequest* request)
+{
+    g_return_val_if_fail(request, nullptr);
+
+    return request->serverKeyString.data();
+}
+
+/**
+ * webkit_push_request_finish:
+ * @request: a #WebKitPushRequest
+ * @endpoint: (nullable): the address messages are sent to, %NULL if there's no subscription
+ * @application_server_key: (nullable): the public key of the server
+ * @p256dh: (nullable): the public key messages are encrypted with
+ * @auth: (nullable): the authentication secret
+ *
+ * Replies with a subscription, whose keys are in base64url: the new one, the one that ended or
+ * the one there is.
+ */
+void webkit_push_request_finish(WebKitPushRequest* request, const char* endpoint, const char* applicationServerKey, const char* p256dh, const char* auth)
+{
+    g_return_if_fail(request);
+    g_return_if_fail(request->reply);
+
+    if (!endpoint)
+        return request->reply(_WebKitPushRequest::Subscription { });
+
+    auto decode = [](const char* key) {
+        return base64URLDecode(String::fromUTF8(key)).value_or(Vector<uint8_t> { });
+    };
+    request->reply(_WebKitPushRequest::Subscription { WebCore::PushSubscriptionData {
+        WebCore::PushSubscriptionIdentifier::generate(),
+        String::fromUTF8(endpoint),
+        std::nullopt,
+        decode(applicationServerKey),
+        decode(p256dh),
+        decode(auth)
+    } });
+}
+
+/**
+ * webkit_push_request_fail:
+ * @request: a #WebKitPushRequest
+ * @message: why, for the site's developers
+ *
+ * Replies that it couldn't be done.
+ */
+void webkit_push_request_fail(WebKitPushRequest* request, const char* message)
+{
+    g_return_if_fail(request);
+    g_return_if_fail(request->reply);
+
+    request->reply(makeUnexpected(WebCore::ExceptionData { WebCore::ExceptionCode::AbortError, String::fromUTF8(message) }));
+}
+#endif
+
 class NetworkSessionDataStoreClient final : public WebsiteDataStoreClient {
 public:
     explicit NetworkSessionDataStoreClient(WebKitNetworkSession* session)
@@ -151,6 +314,44 @@ private:
             g_signal_emit(m_session.get(), signals[OPEN_WINDOW], 0, url.utf8().data(), &webView);
         completionHandler(webView ? &webkitWebViewGetPage(webView) : nullptr);
     }
+
+#if PLATFORM(WPE)
+    void subscribeToPushService(const URL& scope, Vector<uint8_t>&& serverKey, CompletionHandler<void(Expected<WebCore::PushSubscriptionData, WebCore::ExceptionData>&&)>&& completionHandler) override
+    {
+        request(WEBKIT_PUSH_REQUEST_SUBSCRIBE, scope, WTF::move(serverKey), [completionHandler = WTF::move(completionHandler)](auto&& result) mutable {
+            if (!result)
+                completionHandler(makeUnexpected(WTF::move(result.error())));
+            else if (!*result)
+                completionHandler(makeUnexpected(WebCore::ExceptionData { WebCore::ExceptionCode::AbortError, "Couldn't subscribe"_s }));
+            else
+                completionHandler(WTF::move(**result));
+        });
+    }
+
+    void unsubscribeFromPushService(const URL& scope, CompletionHandler<void(Expected<bool, WebCore::ExceptionData>&&)>&& completionHandler) override
+    {
+        request(WEBKIT_PUSH_REQUEST_UNSUBSCRIBE, scope, { }, [completionHandler = WTF::move(completionHandler)](auto&& result) mutable {
+            if (!result)
+                completionHandler(makeUnexpected(WTF::move(result.error())));
+            else
+                completionHandler(result->has_value());
+        });
+    }
+
+    void getPushSubscription(const URL& scope, CompletionHandler<void(Expected<std::optional<WebCore::PushSubscriptionData>, WebCore::ExceptionData>&&)>&& completionHandler) override
+    {
+        request(WEBKIT_PUSH_REQUEST_GET_SUBSCRIPTION, scope, { }, WTF::move(completionHandler));
+    }
+
+    void request(WebKitPushRequestType type, const URL& scope, Vector<uint8_t>&& serverKey, _WebKitPushRequest::Reply&& reply)
+    {
+        auto* request = static_cast<WebKitPushRequest*>(fastMalloc(sizeof(WebKitPushRequest)));
+        new (request) WebKitPushRequest(type, scope, WTF::move(serverKey), WTF::move(reply));
+        if (m_session)
+            g_signal_emit(m_session.get(), signals[PUSH_REQUEST], 0, request);
+        webkit_push_request_unref(request);
+    }
+#endif
 
     GWeakPtr<WebKitNetworkSession> m_session;
 };
@@ -261,6 +462,26 @@ static void webkit_network_session_class_init(WebKitNetworkSessionClass* session
             nullptr,
             WEBKIT_TYPE_WEB_VIEW, 1,
             G_TYPE_STRING);
+
+#if PLATFORM(WPE)
+    /**
+     * WebKitNetworkSession::push-request:
+     * @session: the #WebKitNetworkSession
+     * @request: the #WebKitPushRequest
+     *
+     * This signal is emitted when a site asks something to the push service, once the user
+     * let it send notifications. Reply with webkit_push_request_finish() or
+     * webkit_push_request_fail(), maybe later.
+     */
+    signals[PUSH_REQUEST] =
+        g_signal_new("push-request",
+            G_TYPE_FROM_CLASS(gObjectClass),
+            G_SIGNAL_RUN_LAST,
+            0, nullptr, nullptr,
+            nullptr,
+            G_TYPE_NONE, 1,
+            WEBKIT_TYPE_PUSH_REQUEST);
+#endif
 }
 
 void webkitNetworkSessionDownloadStarted(WebKitNetworkSession* session, WebKitDownload* download)
@@ -713,3 +934,53 @@ WebKitDownload* webkit_network_session_download_uri(WebKitNetworkSession* sessio
 }
 
 #endif // ENABLE(2022_GLIB_API)
+
+#if PLATFORM(WPE)
+/**
+ * webkit_network_session_deliver_push_message:
+ * @session: a #WebKitNetworkSession
+ * @scope: the scope of the subscription, see webkit_push_request_get_scope()
+ * @data: (nullable): the message already decrypted, %NULL if it has no data
+ * @cancellable: (allow-none): a #GCancellable or %NULL to ignore
+ * @callback: (scope async): a #GAsyncReadyCallback to call once it's handled
+ * @user_data: the data to pass to callback function
+ *
+ * Delivers a message of the push service to the service worker of a site, which is started if
+ * it isn't running. The app has to check that the site may send notifications.
+ */
+void webkit_network_session_deliver_push_message(WebKitNetworkSession* session, const char* scope, GBytes* data, GCancellable* cancellable, GAsyncReadyCallback callback, gpointer userData)
+{
+    g_return_if_fail(WEBKIT_IS_NETWORK_SESSION(session));
+    g_return_if_fail(scope);
+
+    WebPushMessage message;
+    message.registrationURL = URL { String::fromUTF8(scope) };
+    if (data)
+        message.pushData = Vector<uint8_t> { span(data) };
+
+    Ref websiteDataStore = webkitWebsiteDataManagerGetDataStore(session->priv->websiteDataManager.get());
+    GRefPtr<GTask> task = adoptGRef(g_task_new(session, cancellable, callback, userData));
+    websiteDataStore->processPushMessage(WTF::move(message), [task = WTF::move(task)](bool shown) {
+        g_task_return_boolean(task.get(), shown);
+    });
+}
+
+/**
+ * webkit_network_session_deliver_push_message_finish:
+ * @session: a #WebKitNetworkSession
+ * @result: a #GAsyncResult
+ * @error: return location for error or %NULL to ignore
+ *
+ * Finish an asynchronous operation started with webkit_network_session_deliver_push_message().
+ *
+ * Returns: %TRUE if a notification was shown. Sites have to do it for each message: a
+ *    subscription that doesn't should end.
+ */
+gboolean webkit_network_session_deliver_push_message_finish(WebKitNetworkSession* session, GAsyncResult* result, GError** error)
+{
+    g_return_val_if_fail(WEBKIT_IS_NETWORK_SESSION(session), FALSE);
+    g_return_val_if_fail(g_task_is_valid(result, session), FALSE);
+
+    return g_task_propagate_boolean(G_TASK(result), error);
+}
+#endif

@@ -664,7 +664,25 @@ void WebSWServerConnection::updateThrottleState()
 
 void WebSWServerConnection::subscribeToPushService(WebCore::ServiceWorkerRegistrationIdentifier registrationIdentifier, Vector<uint8_t>&& applicationServerKey, CompletionHandler<void(Expected<PushSubscriptionData, ExceptionData>&&)>&& completionHandler)
 {
-#if !ENABLE(WEB_PUSH_NOTIFICATIONS)
+#if PLATFORM(WPE)
+    // The app is the push service.
+    RefPtr server = this->server();
+    RefPtr registration = server ? server->getRegistration(registrationIdentifier) : nullptr;
+    CheckedPtr session = this->session();
+    if (!registration || !session) {
+        completionHandler(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, "Subscribing for push requires an active service worker"_s }));
+        return;
+    }
+
+    protect(networkProcess().parentProcessConnection())->sendWithAsyncReply(Messages::NetworkProcessProxy::SubscribeToPushService { session->sessionID(), registration->scopeURLWithoutFragment(), WTF::move(applicationServerKey) }, [weakThis = WeakPtr { *this }, completionHandler = WTF::move(completionHandler), registrableDomain = RegistrableDomain(registration->data().scopeURL)] (Expected<PushSubscriptionData, ExceptionData>&& result) mutable {
+        if (RefPtr resourceLoadStatistics = weakThis && weakThis->session() ? weakThis->session()->resourceLoadStatistics() : nullptr; result && resourceLoadStatistics) {
+            return resourceLoadStatistics->setMostRecentWebPushInteractionTime(WTF::move(registrableDomain), [result = WTF::move(result), completionHandler = WTF::move(completionHandler)] () mutable {
+                completionHandler(WTF::move(result));
+            });
+        }
+        completionHandler(WTF::move(result));
+    });
+#elif !ENABLE(WEB_PUSH_NOTIFICATIONS)
     UNUSED_PARAM(registrationIdentifier);
     UNUSED_PARAM(applicationServerKey);
     completionHandler(makeUnexpected(ExceptionData { ExceptionCode::AbortError, "Push service not implemented"_s }));
@@ -700,7 +718,19 @@ void WebSWServerConnection::subscribeToPushService(WebCore::ServiceWorkerRegistr
 
 void WebSWServerConnection::unsubscribeFromPushService(WebCore::ServiceWorkerRegistrationIdentifier registrationIdentifier, WebCore::PushSubscriptionIdentifier subscriptionIdentifier, CompletionHandler<void(Expected<bool, ExceptionData>&&)>&& completionHandler)
 {
-#if !ENABLE(WEB_PUSH_NOTIFICATIONS)
+#if PLATFORM(WPE)
+    UNUSED_PARAM(subscriptionIdentifier);
+
+    RefPtr server = this->server();
+    RefPtr registration = server ? server->getRegistration(registrationIdentifier) : nullptr;
+    CheckedPtr session = this->session();
+    if (!registration || !session) {
+        completionHandler(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, "Unsubscribing from push requires a service worker"_s }));
+        return;
+    }
+
+    protect(networkProcess().parentProcessConnection())->sendWithAsyncReply(Messages::NetworkProcessProxy::UnsubscribeFromPushService { session->sessionID(), registration->scopeURLWithoutFragment() }, WTF::move(completionHandler));
+#elif !ENABLE(WEB_PUSH_NOTIFICATIONS)
     UNUSED_PARAM(registrationIdentifier);
     UNUSED_PARAM(subscriptionIdentifier);
 
@@ -730,7 +760,17 @@ void WebSWServerConnection::unsubscribeFromPushService(WebCore::ServiceWorkerReg
 
 void WebSWServerConnection::getPushSubscription(WebCore::ServiceWorkerRegistrationIdentifier registrationIdentifier, CompletionHandler<void(Expected<std::optional<PushSubscriptionData>, ExceptionData>&&)>&& completionHandler)
 {
-#if !ENABLE(WEB_PUSH_NOTIFICATIONS)
+#if PLATFORM(WPE)
+    RefPtr server = this->server();
+    RefPtr registration = server ? server->getRegistration(registrationIdentifier) : nullptr;
+    CheckedPtr session = this->session();
+    if (!registration || !session) {
+        completionHandler(makeUnexpected(ExceptionData { ExceptionCode::InvalidStateError, "Getting push subscription requires a service worker"_s }));
+        return;
+    }
+
+    protect(networkProcess().parentProcessConnection())->sendWithAsyncReply(Messages::NetworkProcessProxy::GetPushSubscription { session->sessionID(), registration->scopeURLWithoutFragment() }, WTF::move(completionHandler));
+#elif !ENABLE(WEB_PUSH_NOTIFICATIONS)
     UNUSED_PARAM(registrationIdentifier);
 
     completionHandler(std::optional<PushSubscriptionData>(std::nullopt));

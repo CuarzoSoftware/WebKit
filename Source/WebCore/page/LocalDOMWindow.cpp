@@ -1398,6 +1398,9 @@ int LocalDOMWindow::innerHeight() const
     if (!view)
         return 0;
 
+    if (view->scriptsUseLayoutViewport())
+        return view->unobscuredContentRectIncludingScrollbars().height() / frame->pageZoomFactor();
+
     return view->mapFromLayoutToCSSUnits(static_cast<int>(view->unobscuredContentRectIncludingScrollbars().height()));
 }
 
@@ -1417,6 +1420,9 @@ int LocalDOMWindow::innerWidth() const
     RefPtr view = frame->view();
     if (!view)
         return 0;
+
+    if (view->scriptsUseLayoutViewport())
+        return view->unobscuredContentRectIncludingScrollbars().width() / frame->pageZoomFactor();
 
     return view->mapFromLayoutToCSSUnits(static_cast<int>(view->unobscuredContentRectIncludingScrollbars().width()));
 }
@@ -1472,6 +1478,9 @@ int LocalDOMWindow::scrollX() const
     if (!viewAfterLayout)
         return 0;
 
+    if (viewAfterLayout->scriptsUseLayoutViewport())
+        return viewAfterLayout->layoutViewportScrollPositionInCSSUnits().x();
+
     return viewAfterLayout->mapFromLayoutToCSSUnits(viewAfterLayout->contentsScrollPosition().x());
 }
 
@@ -1499,6 +1508,9 @@ int LocalDOMWindow::scrollY() const
     RefPtr viewAfterLayout = frameAfterLayout->view();
     if (!viewAfterLayout)
         return 0;
+
+    if (viewAfterLayout->scriptsUseLayoutViewport())
+        return viewAfterLayout->layoutViewportScrollPositionInCSSUnits().y();
 
     return viewAfterLayout->mapFromLayoutToCSSUnits(viewAfterLayout->contentsScrollPosition().y());
 }
@@ -1796,7 +1808,9 @@ double LocalDOMWindow::devicePixelRatio() const
     // Page zoom applies to all frames synchronously, so include it in devicePixelRatio
     // for both main frame and iframes. frameScaleFactor() doesn't include page zoom
     // since page zoom is applied globally for rendering.
-    auto frameScaleRatio = frame->frameScaleFactor() * frame->pageZoomFactor();
+    // Neither does it include pinching where the scripts aren't told about it.
+    RefPtr view = frame->view();
+    auto frameScaleRatio = (view && view->scriptsUseLayoutViewport() ? 1 : frame->frameScaleFactor()) * frame->pageZoomFactor();
     return page->deviceScaleFactor() * frameScaleRatio;
 }
 
@@ -1822,8 +1836,14 @@ void LocalDOMWindow::scrollBy(const ScrollToOptions& options) const
 
     ScrollToOptions scrollToOptions = normalizeNonFiniteCoordinatesOrFallBackTo(options, 0, 0);
     FloatSize originalDelta(scrollToOptions.left.value(), scrollToOptions.top.value());
-    scrollToOptions.left.value() += view->mapFromLayoutToCSSUnits(view->contentsScrollPosition().x());
-    scrollToOptions.top.value() += view->mapFromLayoutToCSSUnits(view->contentsScrollPosition().y());
+    if (view->scriptsUseLayoutViewport()) {
+        auto position = view->layoutViewportScrollPositionInCSSUnits();
+        scrollToOptions.left.value() += position.x();
+        scrollToOptions.top.value() += position.y();
+    } else {
+        scrollToOptions.left.value() += view->mapFromLayoutToCSSUnits(view->contentsScrollPosition().x());
+        scrollToOptions.top.value() += view->mapFromLayoutToCSSUnits(view->contentsScrollPosition().y());
+    }
     scrollTo(scrollToOptions, ScrollClamping::Clamped, ScrollSnapPointSelectionMethod::Directional, originalDelta);
 }
 
@@ -1841,9 +1861,8 @@ void LocalDOMWindow::scrollTo(const ScrollToOptions& options, ScrollClamping cla
     if (!view)
         return;
 
-    ScrollToOptions scrollToOptions = normalizeNonFiniteCoordinatesOrFallBackTo(options,
-        view->contentsScrollPosition().x(), view->contentsScrollPosition().y()
-    );
+    auto currentPosition = view->scriptsUseLayoutViewport() ? view->layoutViewportScrollPositionInCSSUnits() : view->contentsScrollPosition();
+    ScrollToOptions scrollToOptions = normalizeNonFiniteCoordinatesOrFallBackTo(options, currentPosition.x(), currentPosition.y());
 
     // This is an optimization for the common case of scrolling to (0, 0) when the scroller is already at the origin.
     // If an animated scroll is in progress, this optimization is skipped to ensure that the animated scroll is really stopped.
@@ -1861,6 +1880,10 @@ void LocalDOMWindow::scrollTo(const ScrollToOptions& options, ScrollClamping cla
     // See https://bugs.webkit.org/show_bug.cgi?id=205059
     auto animated = useSmoothScrolling(scrollToOptions.behavior, protect(document()->documentElement()).get()) ? ScrollIsAnimated::Yes : ScrollIsAnimated::No;
     auto scrollPositionChangeOptions = ScrollPositionChangeOptions::createProgrammaticWithOptions(clamping, animated, snapPointSelectionMethod, originalScrollDelta);
+    if (view->scriptsUseLayoutViewport()) {
+        view->setLayoutViewportScrollPositionInCSSUnits({ static_cast<float>(scrollToOptions.left.value()), static_cast<float>(scrollToOptions.top.value()) }, scrollPositionChangeOptions);
+        return;
+    }
     view->setContentsScrollPosition(layoutPos, scrollPositionChangeOptions);
 }
 

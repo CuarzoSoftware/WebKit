@@ -187,6 +187,11 @@ public:
     virtual void dispatchPendingCallbacksAfterEnsuringDrawing() = 0;
 #endif
 
+#if PLATFORM(WPE)
+    // Another page was loaded while pinching.
+    virtual void cancelTransientZoom() { }
+#endif
+
 #if ENABLE(DAMAGE_TRACKING)
     virtual void resetDamageHistoryForTesting() { }
     virtual void foreachRegionInDamageHistoryForTesting(Function<void(const WebCore::Region&)>&&) const { }
@@ -247,7 +252,7 @@ private:
     virtual void dispatchAfterEnsuringDrawing(IPC::AsyncReplyID) = 0;
 #endif
 
-#if PLATFORM(COCOA) || PLATFORM(GTK)
+#if PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE)
     virtual void adjustTransientZoom(double scale, WebCore::FloatPoint origin) { }
     virtual void commitTransientZoom(double scale, WebCore::FloatPoint origin, CompletionHandler<void()>&&) { }
 #endif

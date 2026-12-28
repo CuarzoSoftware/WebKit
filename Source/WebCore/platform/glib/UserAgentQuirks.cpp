@@ -80,6 +80,10 @@ static bool urlRequiresChromeBrowser(const String& domain, const String& baseDom
     if (domain == "play.xbox.com"_s || baseDomain == "xboxlive.com"_s)
         return true;
 
+    // Instagram doesn't subscribe to push messages, so it never notifies, in any browser that says it's Safari.
+    if (baseDomain == "instagram.com"_s)
+        return true;
+
     // Use Chrome UA for luna.amazon.* otherwise the user gets an error popup when starting a game.
     if (domain.startsWith("luna."_s) && PublicSuffixStore::singleton().domainWithoutPublicSuffix(baseDomain) == "amazon"_s)
         return true;

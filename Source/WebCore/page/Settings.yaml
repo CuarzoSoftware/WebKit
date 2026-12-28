@@ -59,6 +59,7 @@ ClientCoordinatesRelativeToLayoutViewport:
   webcoreOnChange: setNeedsRecalcStyleInAllFrames
   defaultValue:
     WebCore:
+      "PLATFORM(WPE)": true
       default: false
 
 ClipboardAccessPolicy:

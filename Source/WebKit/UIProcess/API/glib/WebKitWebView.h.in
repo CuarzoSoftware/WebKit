@@ -525,6 +525,15 @@ webkit_web_view_set_obscured_content_insets          (WebKitWebView             
                                                       guint                      left);
 
 WEBKIT_API void
+webkit_web_view_pinch_update                         (WebKitWebView             *web_view,
+                                                      gdouble                    scale,
+                                                      gdouble                    x,
+                                                      gdouble                    y);
+
+WEBKIT_API void
+webkit_web_view_pinch_end                            (WebKitWebView             *web_view);
+
+WEBKIT_API void
 webkit_web_view_drag_leave                           (WebKitWebView             *web_view);
 
 WEBKIT_API void

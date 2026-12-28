@@ -1687,10 +1687,15 @@ void Page::setPageScaleFactor(float scale, const IntPoint& origin, bool inStable
     RefPtr mainDocument = localTopDocument();
     RefPtr mainFrameView = mainDocument ? mainDocument->view() : nullptr;
 
+    bool locksLayoutViewport = false;
     if (scale == m_pageScaleFactor) {
         if (mainFrameView && mainFrameView->scrollPosition() != origin && !delegatesScaling())
             mainDocument->updateLayoutIgnorePendingStylesheets({ WebCore::LayoutOptions::UpdateCompositingLayers });
     } else {
+        locksLayoutViewport = mainFrameView && !delegatesScaling() && settings().visualViewportEnabled() && settings().clientCoordinatesRelativeToLayoutViewport();
+        if (locksLayoutViewport)
+            mainFrameView->setLayoutViewportLocked(true);
+
         m_pageScaleFactor = scale;
 
         for (auto& rootFrame : m_rootFrames) {
@@ -1728,6 +1733,9 @@ void Page::setPageScaleFactor(float scale, const IntPoint& origin, bool inStable
         if (mainFrameView->delegatedScrollingMode() != DelegatedScrollingMode::DelegatedToNativeScrollView)
             mainFrameView->setScrollPosition(origin);
     }
+
+    if (locksLayoutViewport)
+        mainFrameView->setLayoutViewportLocked(false);
 
 #if ENABLE(VIDEO)
     if (inStableState) {

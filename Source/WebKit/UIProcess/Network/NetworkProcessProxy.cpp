@@ -1953,6 +1953,32 @@ void NetworkProcessProxy::openWindowFromServiceWorker(PAL::SessionID sessionID, 
     callback(std::nullopt);
 }
 
+#if PLATFORM(WPE)
+void NetworkProcessProxy::subscribeToPushService(PAL::SessionID sessionID, const URL& scopeURL, Vector<uint8_t>&& applicationServerKey, CompletionHandler<void(Expected<PushSubscriptionData, ExceptionData>&&)>&& callback)
+{
+    if (RefPtr store = websiteDataStoreFromSessionID(sessionID))
+        return store->client().subscribeToPushService(scopeURL, WTF::move(applicationServerKey), WTF::move(callback));
+
+    callback(makeUnexpected(ExceptionData { ExceptionCode::AbortError, "No session"_s }));
+}
+
+void NetworkProcessProxy::unsubscribeFromPushService(PAL::SessionID sessionID, const URL& scopeURL, CompletionHandler<void(Expected<bool, ExceptionData>&&)>&& callback)
+{
+    if (RefPtr store = websiteDataStoreFromSessionID(sessionID))
+        return store->client().unsubscribeFromPushService(scopeURL, WTF::move(callback));
+
+    callback(false);
+}
+
+void NetworkProcessProxy::getPushSubscription(PAL::SessionID sessionID, const URL& scopeURL, CompletionHandler<void(Expected<std::optional<PushSubscriptionData>, ExceptionData>&&)>&& callback)
+{
+    if (RefPtr store = websiteDataStoreFromSessionID(sessionID))
+        return store->client().getPushSubscription(scopeURL, WTF::move(callback));
+
+    callback(std::optional<PushSubscriptionData> { });
+}
+#endif
+
 void NetworkProcessProxy::reportConsoleMessage(PAL::SessionID sessionID, const URL& scriptURL, const WebCore::SecurityOriginData& clientOrigin, MessageSource source, MessageLevel level, const String& message, uint64_t requestIdentifier)
 {
     if (RefPtr store = websiteDataStoreFromSessionID(sessionID))

@@ -300,9 +300,50 @@ void DrawingAreaCoordinatedGraphics::didDiscardBackingStore()
     m_renderer->setNeedsDisplay();
     m_renderer->scheduleRenderingUpdate();
 }
+#endif
 
+#if PLATFORM(WPE)
+// GTK's UI process sends the scale of the page and the origin of its layer. WPE's sends what the fingers did since they started
+// (the magnification, and where they're in the view) and the rest is known here, without asking for it first.
+void DrawingAreaCoordinatedGraphics::updateTransientZoom(double magnification, FloatPoint position)
+{
+    static constexpr double maximumScale = 5;
+
+    Ref webPage = m_webPage;
+    double minimumScale = webPage->viewScaleFactor();
+
+    // Step by step: past the limits, it reacts at once when the fingers go back.
+    m_transientZoomScale = std::clamp(m_transientZoomScale * magnification / m_transientZoomMagnification,
+        std::min(minimumScale, m_transientZoomInitialScale), std::max(maximumScale * minimumScale, m_transientZoomInitialScale));
+    m_transientZoomMagnification = magnification;
+
+    // What was under the fingers follows them.
+    m_transientZoomLayerOrigin = m_transientZoomInitialOrigin + toFloatSize(m_transientZoomInitialPosition);
+    m_transientZoomLayerOrigin.scale(1 - m_transientZoomScale / m_transientZoomInitialScale);
+    m_transientZoomLayerOrigin.move(position - m_transientZoomInitialPosition);
+}
+
+void DrawingAreaCoordinatedGraphics::cancelTransientZoom()
+{
+    if (!m_transientZoom)
+        return;
+
+    // The rest of the pinch is ignored.
+    m_transientZoom = false;
+    m_transientZoomCancelled = true;
+    if (m_renderer)
+        m_renderer->cancelTransientZoom();
+}
+#endif
+
+#if PLATFORM(GTK) || PLATFORM(WPE)
 void DrawingAreaCoordinatedGraphics::adjustTransientZoom(double scale, FloatPoint origin)
 {
+#if PLATFORM(WPE)
+    if (m_transientZoomCancelled)
+        return;
+#endif
+
     if (!m_transientZoom) {
         RefPtr frameView = protect(m_webPage)->localMainFrameView();
         if (!frameView)
@@ -312,7 +353,20 @@ void DrawingAreaCoordinatedGraphics::adjustTransientZoom(double scale, FloatPoin
 
         m_transientZoom = true;
         m_transientZoomInitialOrigin = unobscuredContentRect.location();
+#if PLATFORM(WPE)
+        auto insets = frameView->obscuredContentInsets();
+        m_transientZoomInitialPosition = origin - FloatSize(insets.left(), insets.top());
+        m_transientZoomInitialScale = m_transientZoomScale = protect(m_webPage)->totalScaleFactor();
+        m_transientZoomMagnification = 1;
+        m_transientZoomInsets = FloatSize(insets.left(), insets.top());
+#endif
     }
+
+#if PLATFORM(WPE)
+    updateTransientZoom(scale, origin - m_transientZoomInsets);
+    scale = m_transientZoomScale;
+    origin = m_transientZoomLayerOrigin;
+#endif
 
     if (m_renderer) {
         FloatPoint unscrolledOrigin(origin);
@@ -323,6 +377,18 @@ void DrawingAreaCoordinatedGraphics::adjustTransientZoom(double scale, FloatPoin
 
 void DrawingAreaCoordinatedGraphics::commitTransientZoom(double scale, FloatPoint origin, CompletionHandler<void()>&& completionHandler)
 {
+#if PLATFORM(WPE)
+    m_transientZoomCancelled = false;
+    if (!m_transientZoom) {
+        completionHandler();
+        return;
+    }
+
+    updateTransientZoom(scale, origin - m_transientZoomInsets);
+    scale = m_transientZoomScale;
+    origin = m_transientZoomLayerOrigin;
+#endif
+
     if (m_renderer) {
         FloatPoint unscrolledOrigin(origin);
         unscrolledOrigin.moveBy(-m_transientZoomInitialOrigin);

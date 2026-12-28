@@ -73,7 +73,7 @@ private:
     void resetDamageHistoryForTesting() override;
     void foreachRegionInDamageHistoryForTesting(Function<void(const WebCore::Region&)>&&) const override;
 #endif
-#if PLATFORM(GTK)
+#if PLATFORM(GTK) || PLATFORM(WPE)
     void adjustTransientZoom(double, WebCore::FloatPoint, WebCore::FloatPoint) override;
     void commitTransientZoom(double, WebCore::FloatPoint, WebCore::FloatPoint) override;
 #endif

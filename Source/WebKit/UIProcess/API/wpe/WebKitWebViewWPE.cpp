@@ -32,6 +32,7 @@
 
 #include <WebCore/DragActions.h>
 #include <WebCore/SelectionData.h>
+#include <cmath>
 #include <WebCore/ShareableBitmap.h>
 #include <wtf/glib/GRefPtr.h>
 
@@ -575,6 +576,40 @@ void webkit_web_view_set_obscured_content_insets(WebKitWebView* webView, guint t
     auto& page = webkitWebViewGetPage(webView);
     page.setBackgroundExtendsBeyondPage(top || right || bottom || left);
     page.setObscuredContentInsets({ static_cast<float>(top), static_cast<float>(right), static_cast<float>(bottom), static_cast<float>(left) });
+}
+
+/**
+ * webkit_web_view_pinch_update:
+ * @web_view: a #WebKitWebView
+ * @scale: the distance between the fingers, relative to when the pinch started
+ * @x: the X coordinate of the pinch in the view
+ * @y: the Y coordinate of the pinch in the view
+ *
+ * Tells @web_view that two fingers are pinching over it. The first call starts the pinch, and
+ * webkit_web_view_pinch_end() must be called when they're lifted.
+ *
+ * As in other browsers, the page gets wheel events with the control key. If it doesn't prevent the first one, it's zoomed
+ * around the fingers without changing its layout (see webkit_web_view_get_magnification()).
+ */
+void webkit_web_view_pinch_update(WebKitWebView* webView, gdouble scale, gdouble x, gdouble y)
+{
+    g_return_if_fail(WEBKIT_IS_WEB_VIEW(webView));
+    g_return_if_fail(std::isfinite(scale) && scale > 0);
+
+    webkitWebViewGetView(webView).pinchZoom().update(scale, { static_cast<float>(x), static_cast<float>(y) });
+}
+
+/**
+ * webkit_web_view_pinch_end:
+ * @web_view: a #WebKitWebView
+ *
+ * Ends the pinch of webkit_web_view_pinch_update(). It does nothing if there wasn't any.
+ */
+void webkit_web_view_pinch_end(WebKitWebView* webView)
+{
+    g_return_if_fail(WEBKIT_IS_WEB_VIEW(webView));
+
+    webkitWebViewGetView(webView).pinchZoom().end();
 }
 
 /**

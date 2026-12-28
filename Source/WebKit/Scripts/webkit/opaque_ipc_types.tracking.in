@@ -247,6 +247,7 @@
     [Legacy] MessageParam RemoteQueue.WriteTextureWithCopy data
     [Legacy] MessageParam WebPageProxy.BindRemoteAccessibilityFrames dataToken
     [Legacy] MessageParam WebSWServerConnection.SubscribeToPushService applicationServerKey
+    [Legacy] MessageParam NetworkProcessProxy.SubscribeToPushService applicationServerKey
     [Legacy] StructureParam WebKit::CoreIPCPKSecureElementPass.ipcData()
     [Legacy] StructureParam WebKit::CoreIPCCFURL.toVector()
     [Legacy] StructureParam WebKit::NetworkProcessCreationParameters.uiProcessCookieStorageIdentifier

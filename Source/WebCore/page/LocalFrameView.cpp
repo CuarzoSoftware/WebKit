@@ -1992,6 +1992,9 @@ void LocalFrameView::updateLayoutViewport()
     if (layoutContext().layoutPhase() == LocalFrameViewLayoutContext::LayoutPhase::InViewSizeAdjust)
         return;
 
+    if (m_layoutViewportLocked)
+        return;
+
     LayoutRect layoutViewport = layoutViewportRect();
 
     LOG_WITH_STREAM(Scrolling, stream << "\nFrameView " << this << " updateLayoutViewport() totalContentSize " << totalContentsSize() << " unscaledDocumentRect " << (renderView() ? renderView()->unscaledDocumentRect() : IntRect()) << " header height " << headerHeight() << " footer height " << footerHeight() << " fixed behavior " << scrollBehaviorForFixedElements());
@@ -3793,7 +3796,20 @@ void LocalFrameView::scrollPositionChanged(const ScrollPosition& oldPosition, co
     RefPtr page = m_frame->page();
     Seconds throttlingDelay = page ? page->chrome().client().eventThrottlingDelay() : 0_s;
 
-    if (throttlingDelay == 0_s) {
+    // Moving over a page zoomed by pinching only scrolls it at the edges of the layout viewport.
+    bool scrollsPage = true;
+    if (m_layoutViewportLocked)
+        scrollsPage = false;
+    else if (scriptsUseLayoutViewport()) {
+        updateLayoutViewport();
+        auto origin = roundedIntPoint(layoutViewportRect().location());
+        scrollsPage = std::exchange(m_scrollEventOrigin, origin) != origin;
+    } else
+        m_scrollEventOrigin = roundedIntPoint(visualViewportRect().location());
+
+    if (!scrollsPage) {
+        // No event.
+    } else if (throttlingDelay == 0_s) {
         m_delayedScrollEventTimer.stop();
         scheduleScrollEvent();
     } else if (!m_delayedScrollEventTimer.isActive())
@@ -6381,8 +6397,55 @@ FloatRect LocalFrameView::absoluteToClientRect(FloatRect rect, std::optional<flo
     return documentToClientRect(absoluteToDocumentRect(rect, usedZoom));
 }
 
+bool LocalFrameView::scriptsUseLayoutViewport() const
+{
+    auto& settings = m_frame->settings();
+    return m_frame->isMainFrame() && settings.clientCoordinatesRelativeToLayoutViewport() && settings.visualViewportEnabled() && m_frame->frameScaleFactor() != 1;
+}
+
+void LocalFrameView::setLayoutViewportLocked(bool locked)
+{
+    if (m_layoutViewportLocked == locked)
+        return;
+
+    m_layoutViewportLocked = locked;
+    if (locked)
+        return;
+
+    updateLayoutViewport();
+    setViewportConstrainedObjectsNeedLayout();
+
+    auto origin = roundedIntPoint(layoutViewportRect().location());
+    if (std::exchange(m_scrollEventOrigin, origin) != origin)
+        scheduleScrollEvent();
+}
+
+IntPoint LocalFrameView::layoutViewportScrollPositionInCSSUnits() const
+{
+    ASSERT(scriptsUseLayoutViewport());
+    return roundedIntPoint(FloatPoint { layoutViewportRect().location() }.scaled(1 / m_frame->pageZoomFactor()));
+}
+
+void LocalFrameView::setLayoutViewportScrollPositionInCSSUnits(FloatPoint position, const ScrollPositionChangeOptions& options)
+{
+    ASSERT(scriptsUseLayoutViewport());
+    auto minimum = minStableLayoutViewportOrigin();
+    auto maximum = maxStableLayoutViewportOrigin();
+    LayoutPoint origin { position.scaled(m_frame->pageZoomFactor()) };
+    origin = origin.constrainedBetween(minimum, maximum);
+
+    // What's seen of it stays the same.
+    auto visualOffset = visualViewportRect().location() - layoutViewportRect().location();
+    if (options.animated == ScrollIsAnimated::No && !m_layoutViewportOverrideRect)
+        setBaseLayoutViewportOrigin(origin);
+    setScrollPosition(roundedIntPoint(FloatPoint { origin + visualOffset }.scaled(m_frame->frameScaleFactor())), options);
+}
+
 FloatSize LocalFrameView::documentToClientOffset() const
 {
+    if (scriptsUseLayoutViewport())
+        return -toFloatSize(layoutViewportRect().location()).scaled(1 / m_frame->pageZoomFactor());
+
     FloatSize clientOrigin;
     RefPtr document = m_frame->document();
     if (document && document->quirks().shouldUseLayoutViewportForClientRects())

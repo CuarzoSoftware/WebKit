@@ -4192,10 +4192,11 @@ std::pair<HandleUserInputEventResult, OptionSet<EventHandling>> WebPage::wheelEv
     return { result, handling };
 }
 
-#if PLATFORM(IOS_FAMILY)
+#if PLATFORM(IOS_FAMILY) || PLATFORM(WPE)
 void WebPage::dispatchWheelEventWithoutScrolling(FrameIdentifier frameID, const WebWheelEvent& wheelEvent, CompletionHandler<void(bool, std::optional<RemoteUserInputEventData>)>&& completionHandler)
 {
-#if ENABLE(KINETIC_SCROLLING)
+    // In WPE these are pinches: whether the last scroll could be prevented has nothing to do with them.
+#if ENABLE(KINETIC_SCROLLING) && !PLATFORM(WPE)
     RefPtr frame = WebProcess::singleton().webFrame(frameID);
     RefPtr localFrame = frame ? frame->coreLocalFrame() : nullptr;
     auto gestureState = localFrame ? localFrame->eventHandler().wheelScrollGestureState() : std::nullopt;
@@ -8180,6 +8181,13 @@ void WebPage::didCommitLoad(WebFrame* frame)
     // Most likely, this is actually the first load to be committed in this page.
     if (frame->coreLocalFrame()->loader().previousURL().isValid())
         reportUsedFeatures();
+
+#if PLATFORM(WPE)
+    if (frame->isMainFrame()) {
+        if (RefPtr drawingArea = m_drawingArea)
+            drawingArea->cancelTransientZoom();
+    }
+#endif
 
     // Only restore the scale factor for standard frame loads (of the main frame).
     if (frame->coreLocalFrame()->loader().loadType() == FrameLoadType::Standard) {

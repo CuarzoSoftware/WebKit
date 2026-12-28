@@ -89,6 +89,9 @@ void View::willStartLoad()
 
 void View::didChangePageID()
 {
+    if (m_pinchZoom)
+        m_pinchZoom->pageDidChange();
+
     m_client->didChangePageID(*this);
 }
 
@@ -135,6 +138,13 @@ void View::themeColorDidChange()
 void View::pageScaleFactorDidChange()
 {
     m_client->pageScaleFactorDidChange(*this);
+}
+
+PinchZoom& View::pinchZoom()
+{
+    if (!m_pinchZoom)
+        m_pinchZoom = PinchZoom::create(*m_pageProxy);
+    return *m_pinchZoom;
 }
 
 void View::setSize(const WebCore::IntSize& size)

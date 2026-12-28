@@ -127,9 +127,10 @@ private:
     void resetDamageHistoryForTesting() override;
     void foreachRegionInDamageHistoryForTesting(Function<void(const WebCore::Region&)>&&) const override;
 #endif
-#if PLATFORM(GTK)
+#if PLATFORM(GTK) || PLATFORM(WPE)
     void adjustTransientZoom(double, WebCore::FloatPoint, WebCore::FloatPoint) override;
     void commitTransientZoom(double, WebCore::FloatPoint, WebCore::FloatPoint) override;
+    void cancelTransientZoom() override;
 
     WebCore::FloatPoint constrainTransientZoomOrigin(double, WebCore::FloatPoint) const;
     WebCore::CoordinatedPlatformLayer* layerForTransientZoom() const;
@@ -154,7 +155,7 @@ private:
     std::unique_ptr<WebCore::SkiaPaintingEngine> m_skiaPaintingEngine;
     HashMap<uint64_t, Ref<WebCore::CoordinatedImageBackingStore>> m_imageBackingStores;
 
-#if PLATFORM(GTK)
+#if PLATFORM(GTK) || PLATFORM(WPE)
     bool m_transientZoom { false };
     double m_transientZoomScale { 1 };
     WebCore::FloatPoint m_transientZoomOrigin;

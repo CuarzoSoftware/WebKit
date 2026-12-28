@@ -12,8 +12,12 @@ GTK or Qt. This repo exists for these reasons:
   `webkit_web_view_drag_*` functions. Kay's web view needs them, so it can't be built with a distribution's WPE WebKit.
 - **Pages under translucent toolbars.** `webkit_web_view_set_obscured_content_insets` tells the page which edges of the view are
   covered, as Safari does with its toolbar: it's laid out in what's left, and still drawn below them.
-- **Notifications and shared screens.** Notifications can also come from service workers and with their site's origin, sites that look for push
-  notifications are answered properly, and the desktop is told when a page stops sharing the screen.
+- **Pinching.** WPE doesn't handle a touchpad's pinches. `webkit_web_view_pinch_update` and `webkit_web_view_pinch_end` zoom the page
+  around the pointer as Chrome does, unless the page uses the pinch itself, as maps do. Pages aren't told that they're smaller, scrolled or
+  on another screen (only their visual viewport is), so what's fixed to the window stays in its place.
+- **Notifications and shared screens.** Notifications can also come from service workers and with their site's origin, and the desktop is told when a page stops sharing the screen.
+- **Push notifications.** WPE has no push service. The app can be it here: `WebKitNetworkSession::push-request` tells it what sites ask
+  (`WebKitPushRequest`), and `webkit_network_session_deliver_push_message` gives them their messages, starting their service worker.
 - **Video calls.** WPE's calls work between two pages, but not with the servers of most services. The changes here make them work with
   [Jitsi](https://jitsi.org), let shared screens and TURN servers be used, show and send the right colors, and send smaller or paused video
   when the page asks for it. Calls with many participants get valid offers, and cameras are found from inside the sandbox. Answers that leave out the connection data of the sections they reject, as Google Meet's do, are accepted; a camera added to a call that began without it is sent, and the videos of others play even if the page creates them out of view. Shared screens are captured at the frame rate and size that the page asks for. Local addresses are only given to pages allowed to use the camera or the microphone.

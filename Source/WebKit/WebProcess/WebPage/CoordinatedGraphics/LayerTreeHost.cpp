@@ -187,7 +187,7 @@ void LayerTreeHost::updateRendering()
         m_overlayCompositingLayer->flushCompositingState(visibleContentsRect());
 
     OptionSet<FinalizeRenderingUpdateFlags> flags;
-#if PLATFORM(GTK)
+#if PLATFORM(GTK) || PLATFORM(WPE)
     if (!m_transientZoom)
         flags.add(FinalizeRenderingUpdateFlags::ApplyScrollingTreeLayerPositions);
 #else
@@ -202,7 +202,7 @@ void LayerTreeHost::updateRendering()
         rootLayer.setSize(page->size());
     }
 
-#if PLATFORM(GTK)
+#if PLATFORM(GTK) || PLATFORM(WPE)
     // If we have an active transient zoom, we want the zoom to win over any changes
     // that WebCore makes to the relevant layers, so re-apply our changes after flushing.
     if (m_transientZoom)
@@ -469,7 +469,7 @@ void LayerTreeHost::requestCompositionForRenderingUpdate()
     WTFEmitSignpost(this, RequestCompositionForRenderingUpdate);
 }
 
-#if PLATFORM(GTK)
+#if PLATFORM(GTK) || PLATFORM(WPE)
 FloatPoint LayerTreeHost::constrainTransientZoomOrigin(double scale, FloatPoint origin) const
 {
     Ref webPage = m_webPage;
@@ -500,7 +500,7 @@ FloatPoint LayerTreeHost::constrainTransientZoomOrigin(double scale, FloatPoint 
 CoordinatedPlatformLayer* LayerTreeHost::layerForTransientZoom() const
 {
     auto* frameView = protect(m_webPage)->localMainFrameView();
-    if (!frameView)
+    if (!frameView || !frameView->renderView() || !frameView->renderView()->layer())
         return nullptr;
 
     RenderLayerBacking* renderViewBacking = frameView->renderView()->layer()->backing();
@@ -519,6 +519,8 @@ void LayerTreeHost::applyTransientZoomToLayers(double scale, FloatPoint origin)
     // FIXME: Scrollbars should stay in-place and change height while zooming.
     FloatPoint constrainedOrigin = constrainTransientZoomOrigin(scale, origin);
     auto* zoomLayer = layerForTransientZoom();
+    if (!zoomLayer)
+        return;
 
     TransformationMatrix transform;
     transform.translate(constrainedOrigin.x(), constrainedOrigin.y());
@@ -552,9 +554,10 @@ void LayerTreeHost::commitTransientZoom(double scale, FloatPoint origin, FloatPo
         TransformationMatrix finalTransform;
         finalTransform.scale(scale);
 
-        auto* zoomLayer = layerForTransientZoom();
-        Locker locker { zoomLayer->lock() };
-        zoomLayer->setTransform(finalTransform);
+        if (auto* zoomLayer = layerForTransientZoom()) {
+            Locker locker { zoomLayer->lock() };
+            zoomLayer->setTransform(finalTransform);
+        }
     }
 
     m_transientZoom = false;
@@ -563,6 +566,13 @@ void LayerTreeHost::commitTransientZoom(double scale, FloatPoint origin, FloatPo
 
     Ref webPage = m_webPage;
     webPage->scalePage(scale / webPage->viewScaleFactor(), roundedIntPoint(-unscrolledOrigin));
+}
+
+void LayerTreeHost::cancelTransientZoom()
+{
+    m_transientZoom = false;
+    m_transientZoomScale = 1;
+    m_transientZoomOrigin = FloatPoint();
 }
 #endif
 

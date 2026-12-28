@@ -1,0 +1,1107 @@
+--- a/Source/WebCore/dom/Element.cpp
++++ b/Source/WebCore/dom/Element.cpp
+@@ -1750,8 +1750,12 @@
+     document->updateLayoutIgnorePendingStylesheets({ LayoutOptions::TreatContentVisibilityHiddenAsVisible, LayoutOptions::TreatContentVisibilityAutoAsVisible }, this);
+ 
+     if (document->scrollingElement() == this) {
+-        if (RefPtr frame = documentFrameWithNonNullView())
+-            return adjustContentsScrollPositionOrSizeForZoom(protect(frame->view())->contentsScrollPosition().x(), *frame);
++        if (RefPtr frame = documentFrameWithNonNullView()) {
++            RefPtr view = frame->view();
++            if (view->scriptsUseLayoutViewport())
++                return view->layoutViewportScrollPositionInCSSUnits().x();
++            return adjustContentsScrollPositionOrSizeForZoom(view->contentsScrollPosition().x(), *frame);
++        }
+         return 0;
+     }
+ 
+@@ -1766,8 +1770,12 @@
+     document->updateLayoutIgnorePendingStylesheets({ LayoutOptions::TreatContentVisibilityHiddenAsVisible, LayoutOptions::TreatContentVisibilityAutoAsVisible }, this);
+ 
+     if (document->scrollingElement() == this) {
+-        if (RefPtr frame = documentFrameWithNonNullView())
+-            return adjustContentsScrollPositionOrSizeForZoom(protect(frame->view())->contentsScrollPosition().y(), *frame);
++        if (RefPtr frame = documentFrameWithNonNullView()) {
++            RefPtr view = frame->view();
++            if (view->scriptsUseLayoutViewport())
++                return view->layoutViewportScrollPositionInCSSUnits().y();
++            return adjustContentsScrollPositionOrSizeForZoom(view->contentsScrollPosition().y(), *frame);
++        }
+         return 0;
+     }
+ 
+@@ -1790,6 +1798,10 @@
+ 
+     if (document->scrollingElement() == this) {
+         if (RefPtr frame = documentFrameWithNonNullView()) {
++            if (RefPtr view = frame->view(); view->scriptsUseLayoutViewport()) {
++                view->setLayoutViewportScrollPositionInCSSUnits(FloatPoint(newLeft, view->layoutViewportScrollPositionInCSSUnits().y()), options);
++                return;
++            }
+             IntPoint position(clampTo<int>(newLeft * frame->pageZoomFactor() * frame->frameScaleFactor()), protect(frame->view())->scrollY());
+             protect(frame->view())->setScrollPosition(position, options);
+         }
+@@ -1818,6 +1830,10 @@
+ 
+     if (document->scrollingElement() == this) {
+         if (RefPtr frame = documentFrameWithNonNullView()) {
++            if (RefPtr view = frame->view(); view->scriptsUseLayoutViewport()) {
++                view->setLayoutViewportScrollPositionInCSSUnits(FloatPoint(view->layoutViewportScrollPositionInCSSUnits().x(), newTop), options);
++                return;
++            }
+             IntPoint position(protect(frame->view())->scrollX(), clampTo<int>(newTop * frame->pageZoomFactor() * frame->frameScaleFactor()));
+             protect(frame->view())->setScrollPosition(position, options);
+         }
+--- a/Source/WebCore/dom/TreeScope.cpp
++++ b/Source/WebCore/dom/TreeScope.cpp
+@@ -367,8 +367,7 @@
+     if (!document.frame() || !document.view())
+         return std::nullopt;
+ 
+-    const auto& settings = document.frame()->settings();
+-    if (settings.visualViewportEnabled() && settings.clientCoordinatesRelativeToLayoutViewport()) {
++    if (document.view() && document.view()->scriptsUseLayoutViewport()) {
+         document.updateLayout();
+         if (!document.view() || !document.hasLivingRenderTree())
+             return std::nullopt;
+--- a/Source/WebCore/page/EventHandler.cpp
++++ b/Source/WebCore/page/EventHandler.cpp
+@@ -3632,8 +3632,13 @@
+                 if (auto wheelEventDataForRemoteFrame = userInputEventDataForRemoteFrame(remoteSubframe.get(), result.doublePointInInnerNodeFrame()))
+                     return *wheelEventDataForRemoteFrame;
+             } else if (RefPtr widget = widgetForElement(*element)) {
+-                if (passWheelEventToWidget(event, *widget, processingSteps))
+-                    return completeWidgetWheelEvent(event, widget, scrollableArea);
++                if (RefPtr subframeView = dynamicDowncast<LocalFrameView>(*widget)) {
++                    auto [subframeResult, subframeHandling] = subframeView->frame().eventHandler().handleWheelEvent(event, processingSteps);
++                    if (subframeHandling.contains(EventHandling::DefaultPrevented))
++                        handling.add(EventHandling::DefaultPrevented);
++                    if (subframeResult.wasHandled())
++                        return completeWidgetWheelEvent(event, widget, scrollableArea);
++                }
+             }
+         }
+ 
+--- a/Source/WebCore/page/LocalDOMWindow.cpp
++++ b/Source/WebCore/page/LocalDOMWindow.cpp
+@@ -1398,6 +1398,9 @@
+     if (!view)
+         return 0;
+ 
++    if (view->scriptsUseLayoutViewport())
++        return view->unobscuredContentRectIncludingScrollbars().height() / frame->pageZoomFactor();
++
+     return view->mapFromLayoutToCSSUnits(static_cast<int>(view->unobscuredContentRectIncludingScrollbars().height()));
+ }
+ 
+@@ -1418,6 +1421,9 @@
+     if (!view)
+         return 0;
+ 
++    if (view->scriptsUseLayoutViewport())
++        return view->unobscuredContentRectIncludingScrollbars().width() / frame->pageZoomFactor();
++
+     return view->mapFromLayoutToCSSUnits(static_cast<int>(view->unobscuredContentRectIncludingScrollbars().width()));
+ }
+ 
+@@ -1472,6 +1478,9 @@
+     if (!viewAfterLayout)
+         return 0;
+ 
++    if (viewAfterLayout->scriptsUseLayoutViewport())
++        return viewAfterLayout->layoutViewportScrollPositionInCSSUnits().x();
++
+     return viewAfterLayout->mapFromLayoutToCSSUnits(viewAfterLayout->contentsScrollPosition().x());
+ }
+ 
+@@ -1500,6 +1509,9 @@
+     if (!viewAfterLayout)
+         return 0;
+ 
++    if (viewAfterLayout->scriptsUseLayoutViewport())
++        return viewAfterLayout->layoutViewportScrollPositionInCSSUnits().y();
++
+     return viewAfterLayout->mapFromLayoutToCSSUnits(viewAfterLayout->contentsScrollPosition().y());
+ }
+ 
+@@ -1796,7 +1808,9 @@
+     // Page zoom applies to all frames synchronously, so include it in devicePixelRatio
+     // for both main frame and iframes. frameScaleFactor() doesn't include page zoom
+     // since page zoom is applied globally for rendering.
+-    auto frameScaleRatio = frame->frameScaleFactor() * frame->pageZoomFactor();
++    // Neither does it include pinching where the scripts aren't told about it.
++    RefPtr view = frame->view();
++    auto frameScaleRatio = (view && view->scriptsUseLayoutViewport() ? 1 : frame->frameScaleFactor()) * frame->pageZoomFactor();
+     return page->deviceScaleFactor() * frameScaleRatio;
+ }
+ 
+@@ -1822,8 +1836,14 @@
+ 
+     ScrollToOptions scrollToOptions = normalizeNonFiniteCoordinatesOrFallBackTo(options, 0, 0);
+     FloatSize originalDelta(scrollToOptions.left.value(), scrollToOptions.top.value());
+-    scrollToOptions.left.value() += view->mapFromLayoutToCSSUnits(view->contentsScrollPosition().x());
+-    scrollToOptions.top.value() += view->mapFromLayoutToCSSUnits(view->contentsScrollPosition().y());
++    if (view->scriptsUseLayoutViewport()) {
++        auto position = view->layoutViewportScrollPositionInCSSUnits();
++        scrollToOptions.left.value() += position.x();
++        scrollToOptions.top.value() += position.y();
++    } else {
++        scrollToOptions.left.value() += view->mapFromLayoutToCSSUnits(view->contentsScrollPosition().x());
++        scrollToOptions.top.value() += view->mapFromLayoutToCSSUnits(view->contentsScrollPosition().y());
++    }
+     scrollTo(scrollToOptions, ScrollClamping::Clamped, ScrollSnapPointSelectionMethod::Directional, originalDelta);
+ }
+ 
+@@ -1841,9 +1861,8 @@
+     if (!view)
+         return;
+ 
+-    ScrollToOptions scrollToOptions = normalizeNonFiniteCoordinatesOrFallBackTo(options,
+-        view->contentsScrollPosition().x(), view->contentsScrollPosition().y()
+-    );
++    auto currentPosition = view->scriptsUseLayoutViewport() ? view->layoutViewportScrollPositionInCSSUnits() : view->contentsScrollPosition();
++    ScrollToOptions scrollToOptions = normalizeNonFiniteCoordinatesOrFallBackTo(options, currentPosition.x(), currentPosition.y());
+ 
+     // This is an optimization for the common case of scrolling to (0, 0) when the scroller is already at the origin.
+     // If an animated scroll is in progress, this optimization is skipped to ensure that the animated scroll is really stopped.
+@@ -1861,6 +1880,10 @@
+     // See https://bugs.webkit.org/show_bug.cgi?id=205059
+     auto animated = useSmoothScrolling(scrollToOptions.behavior, protect(document()->documentElement()).get()) ? ScrollIsAnimated::Yes : ScrollIsAnimated::No;
+     auto scrollPositionChangeOptions = ScrollPositionChangeOptions::createProgrammaticWithOptions(clamping, animated, snapPointSelectionMethod, originalScrollDelta);
++    if (view->scriptsUseLayoutViewport()) {
++        view->setLayoutViewportScrollPositionInCSSUnits({ static_cast<float>(scrollToOptions.left.value()), static_cast<float>(scrollToOptions.top.value()) }, scrollPositionChangeOptions);
++        return;
++    }
+     view->setContentsScrollPosition(layoutPos, scrollPositionChangeOptions);
+ }
+ 
+--- a/Source/WebCore/page/LocalFrameView.cpp
++++ b/Source/WebCore/page/LocalFrameView.cpp
+@@ -1992,6 +1992,9 @@
+     if (layoutContext().layoutPhase() == LocalFrameViewLayoutContext::LayoutPhase::InViewSizeAdjust)
+         return;
+ 
++    if (m_layoutViewportLocked)
++        return;
++
+     LayoutRect layoutViewport = layoutViewportRect();
+ 
+     LOG_WITH_STREAM(Scrolling, stream << "\nFrameView " << this << " updateLayoutViewport() totalContentSize " << totalContentsSize() << " unscaledDocumentRect " << (renderView() ? renderView()->unscaledDocumentRect() : IntRect()) << " header height " << headerHeight() << " footer height " << footerHeight() << " fixed behavior " << scrollBehaviorForFixedElements());
+@@ -3793,7 +3796,20 @@
+     RefPtr page = m_frame->page();
+     Seconds throttlingDelay = page ? page->chrome().client().eventThrottlingDelay() : 0_s;
+ 
+-    if (throttlingDelay == 0_s) {
++    // Moving over a page zoomed by pinching only scrolls it at the edges of the layout viewport.
++    bool scrollsPage = true;
++    if (m_layoutViewportLocked)
++        scrollsPage = false;
++    else if (scriptsUseLayoutViewport()) {
++        updateLayoutViewport();
++        auto origin = roundedIntPoint(layoutViewportRect().location());
++        scrollsPage = std::exchange(m_scrollEventOrigin, origin) != origin;
++    } else
++        m_scrollEventOrigin = roundedIntPoint(visualViewportRect().location());
++
++    if (!scrollsPage) {
++        // No event.
++    } else if (throttlingDelay == 0_s) {
+         m_delayedScrollEventTimer.stop();
+         scheduleScrollEvent();
+     } else if (!m_delayedScrollEventTimer.isActive())
+@@ -6381,8 +6397,55 @@
+     return documentToClientRect(absoluteToDocumentRect(rect, usedZoom));
+ }
+ 
++bool LocalFrameView::scriptsUseLayoutViewport() const
++{
++    auto& settings = m_frame->settings();
++    return m_frame->isMainFrame() && settings.clientCoordinatesRelativeToLayoutViewport() && settings.visualViewportEnabled() && m_frame->frameScaleFactor() != 1;
++}
++
++void LocalFrameView::setLayoutViewportLocked(bool locked)
++{
++    if (m_layoutViewportLocked == locked)
++        return;
++
++    m_layoutViewportLocked = locked;
++    if (locked)
++        return;
++
++    updateLayoutViewport();
++    setViewportConstrainedObjectsNeedLayout();
++
++    auto origin = roundedIntPoint(layoutViewportRect().location());
++    if (std::exchange(m_scrollEventOrigin, origin) != origin)
++        scheduleScrollEvent();
++}
++
++IntPoint LocalFrameView::layoutViewportScrollPositionInCSSUnits() const
++{
++    ASSERT(scriptsUseLayoutViewport());
++    return roundedIntPoint(FloatPoint { layoutViewportRect().location() }.scaled(1 / m_frame->pageZoomFactor()));
++}
++
++void LocalFrameView::setLayoutViewportScrollPositionInCSSUnits(FloatPoint position, const ScrollPositionChangeOptions& options)
++{
++    ASSERT(scriptsUseLayoutViewport());
++    auto minimum = minStableLayoutViewportOrigin();
++    auto maximum = maxStableLayoutViewportOrigin();
++    LayoutPoint origin { position.scaled(m_frame->pageZoomFactor()) };
++    origin = origin.constrainedBetween(minimum, maximum);
++
++    // What's seen of it stays the same.
++    auto visualOffset = visualViewportRect().location() - layoutViewportRect().location();
++    if (options.animated == ScrollIsAnimated::No && !m_layoutViewportOverrideRect)
++        setBaseLayoutViewportOrigin(origin);
++    setScrollPosition(roundedIntPoint(FloatPoint { origin + visualOffset }.scaled(m_frame->frameScaleFactor())), options);
++}
++
+ FloatSize LocalFrameView::documentToClientOffset() const
+ {
++    if (scriptsUseLayoutViewport())
++        return -toFloatSize(layoutViewportRect().location()).scaled(1 / m_frame->pageZoomFactor());
++
+     FloatSize clientOrigin;
+     RefPtr document = m_frame->document();
+     if (document && document->quirks().shouldUseLayoutViewportForClientRects())
+--- a/Source/WebCore/page/LocalFrameView.h
++++ b/Source/WebCore/page/LocalFrameView.h
+@@ -550,6 +550,15 @@
+     FloatRect absoluteToClientRect(FloatRect, std::optional<float> usedZoom = { }) const;
+ 
+     FloatSize documentToClientOffset() const;
++
++    // The page is zoomed by pinching, and its scripts aren't told (other than with the visual viewport): sizes, positions and
++    // scrolling are the ones of the layout viewport.
++    bool scriptsUseLayoutViewport() const;
++    IntPoint layoutViewportScrollPositionInCSSUnits() const;
++    // While the scale of the page and its scroll position change, one after the other: in between, the layout viewport would be
++    // moved to contain what would be seen then, and what's fixed to it with it.
++    void setLayoutViewportLocked(bool);
++    void setLayoutViewportScrollPositionInCSSUnits(FloatPoint, const ScrollPositionChangeOptions&);
+     WEBCORE_EXPORT FloatRect documentToClientRect(FloatRect) const;
+     FloatPoint documentToClientPoint(FloatPoint) const;
+     DoublePoint documentToClientPoint(DoublePoint) const;
+@@ -1036,6 +1045,8 @@
+     IntRect* m_cachedWindowClipRect { nullptr };
+ 
+     LayoutPoint m_layoutViewportOrigin;
++    IntPoint m_scrollEventOrigin; // Of the layout viewport, when scrolling was last told to the scripts
++    bool m_layoutViewportLocked { false };
+     std::optional<LayoutRect> m_layoutViewportOverrideRect;
+     std::optional<LayoutRect> m_visualViewportOverrideRect; // Used when the iOS keyboard is showing.
+ 
+--- a/Source/WebCore/page/Page.cpp
++++ b/Source/WebCore/page/Page.cpp
+@@ -1687,10 +1687,15 @@
+     RefPtr mainDocument = localTopDocument();
+     RefPtr mainFrameView = mainDocument ? mainDocument->view() : nullptr;
+ 
++    bool locksLayoutViewport = false;
+     if (scale == m_pageScaleFactor) {
+         if (mainFrameView && mainFrameView->scrollPosition() != origin && !delegatesScaling())
+             mainDocument->updateLayoutIgnorePendingStylesheets({ WebCore::LayoutOptions::UpdateCompositingLayers });
+     } else {
++        locksLayoutViewport = mainFrameView && !delegatesScaling() && settings().visualViewportEnabled() && settings().clientCoordinatesRelativeToLayoutViewport();
++        if (locksLayoutViewport)
++            mainFrameView->setLayoutViewportLocked(true);
++
+         m_pageScaleFactor = scale;
+ 
+         for (auto& rootFrame : m_rootFrames) {
+@@ -1729,6 +1734,9 @@
+             mainFrameView->setScrollPosition(origin);
+     }
+ 
++    if (locksLayoutViewport)
++        mainFrameView->setLayoutViewportLocked(false);
++
+ #if ENABLE(VIDEO)
+     if (inStableState) {
+         forEachMediaElement([] (HTMLMediaElement& element) {
+--- a/Source/WebCore/page/scrolling/ScrollingTreeFrameScrollingNode.cpp
++++ b/Source/WebCore/page/scrolling/ScrollingTreeFrameScrollingNode.cpp
+@@ -95,7 +95,9 @@
+     if (state->hasChangedProperty(ScrollingStateNode::Property::OverrideVisualViewportSize))
+         m_overrideVisualViewportSize = state->overrideVisualViewportSize();
+ 
+-    if (state->hasChangedProperty(ScrollingStateNode::Property::LayoutViewport)) {
++    // With a new scroll position in this commit (as when the scale of the page changes), it's updated when that's applied: with the
++    // old position and the new scale it would be moved to where nothing is seen.
++    if (state->hasChangedProperty(ScrollingStateNode::Property::LayoutViewport) && !state->hasChangedProperty(ScrollingStateNode::Property::RequestedScrollPosition)) {
+         // This requires that minLayoutViewportOrigin and maxLayoutViewportOrigin have been updated.
+         updateViewportForCurrentScrollPosition({ });
+     }
+--- a/Source/WebCore/page/Settings.yaml
++++ b/Source/WebCore/page/Settings.yaml
+@@ -59,6 +59,7 @@
+   webcoreOnChange: setNeedsRecalcStyleInAllFrames
+   defaultValue:
+     WebCore:
++      "PLATFORM(WPE)": true
+       default: false
+ 
+ ClipboardAccessPolicy:
+--- a/Source/WebKit/SourcesWPE.txt
++++ b/Source/WebKit/SourcesWPE.txt
+@@ -286,6 +286,7 @@
+ 
+ UIProcess/wpe/AcceleratedBackingStore.cpp
+ UIProcess/wpe/DisplayVBlankMonitorWPE.cpp
++UIProcess/wpe/PinchZoom.cpp
+ UIProcess/wpe/ScreenManagerWPE.cpp
+ UIProcess/wpe/SystemSettingsManagerProxyWPE.cpp
+ UIProcess/wpe/WPEUtilities.cpp
+--- a/Source/WebKit/UIProcess/API/glib/WebKitWebView.h.in
++++ b/Source/WebKit/UIProcess/API/glib/WebKitWebView.h.in
+@@ -525,6 +525,15 @@
+                                                       guint                      left);
+ 
+ WEBKIT_API void
++webkit_web_view_pinch_update                         (WebKitWebView             *web_view,
++                                                      gdouble                    scale,
++                                                      gdouble                    x,
++                                                      gdouble                    y);
++
++WEBKIT_API void
++webkit_web_view_pinch_end                            (WebKitWebView             *web_view);
++
++WEBKIT_API void
+ webkit_web_view_drag_leave                           (WebKitWebView             *web_view);
+ 
+ WEBKIT_API void
+--- a/Source/WebKit/UIProcess/API/wpe/WebKitWebViewWPE.cpp
++++ b/Source/WebKit/UIProcess/API/wpe/WebKitWebViewWPE.cpp
+@@ -32,6 +32,7 @@
+ 
+ #include <WebCore/DragActions.h>
+ #include <WebCore/SelectionData.h>
++#include <cmath>
+ #include <WebCore/ShareableBitmap.h>
+ #include <wtf/glib/GRefPtr.h>
+ 
+@@ -578,6 +579,40 @@
+ }
+ 
+ /**
++ * webkit_web_view_pinch_update:
++ * @web_view: a #WebKitWebView
++ * @scale: the distance between the fingers, relative to when the pinch started
++ * @x: the X coordinate of the pinch in the view
++ * @y: the Y coordinate of the pinch in the view
++ *
++ * Tells @web_view that two fingers are pinching over it. The first call starts the pinch, and
++ * webkit_web_view_pinch_end() must be called when they're lifted.
++ *
++ * As in other browsers, the page gets wheel events with the control key. If it doesn't prevent the first one, it's zoomed
++ * around the fingers without changing its layout (see webkit_web_view_get_magnification()).
++ */
++void webkit_web_view_pinch_update(WebKitWebView* webView, gdouble scale, gdouble x, gdouble y)
++{
++    g_return_if_fail(WEBKIT_IS_WEB_VIEW(webView));
++    g_return_if_fail(std::isfinite(scale) && scale > 0);
++
++    webkitWebViewGetView(webView).pinchZoom().update(scale, { static_cast<float>(x), static_cast<float>(y) });
++}
++
++/**
++ * webkit_web_view_pinch_end:
++ * @web_view: a #WebKitWebView
++ *
++ * Ends the pinch of webkit_web_view_pinch_update(). It does nothing if there wasn't any.
++ */
++void webkit_web_view_pinch_end(WebKitWebView* webView)
++{
++    g_return_if_fail(WEBKIT_IS_WEB_VIEW(webView));
++
++    webkitWebViewGetView(webView).pinchZoom().end();
++}
++
++/**
+  * webkit_web_view_get_theme_color:
+  * @web_view: a #WebKitWebView
+  * @color: (out): a #WebKitColor to fill in with the theme color
+--- a/Source/WebKit/UIProcess/API/wpe/WPEWebView.cpp
++++ b/Source/WebKit/UIProcess/API/wpe/WPEWebView.cpp
+@@ -89,6 +89,9 @@
+ 
+ void View::didChangePageID()
+ {
++    if (m_pinchZoom)
++        m_pinchZoom->pageDidChange();
++
+     m_client->didChangePageID(*this);
+ }
+ 
+@@ -137,6 +140,13 @@
+     m_client->pageScaleFactorDidChange(*this);
+ }
+ 
++PinchZoom& View::pinchZoom()
++{
++    if (!m_pinchZoom)
++        m_pinchZoom = PinchZoom::create(*m_pageProxy);
++    return *m_pinchZoom;
++}
++
+ void View::setSize(const WebCore::IntSize& size)
+ {
+     m_size = size;
+--- a/Source/WebKit/UIProcess/API/wpe/WPEWebView.h
++++ b/Source/WebKit/UIProcess/API/wpe/WPEWebView.h
+@@ -29,6 +29,7 @@
+ #include "InputMethodFilter.h"
+ #include "KeyAutoRepeatHandler.h"
+ #include "PageClientImpl.h"
++#include "PinchZoom.h"
+ #include "WebFullScreenManagerProxy.h"
+ #include "WebPageProxy.h"
+ #include <WebCore/ActivityState.h>
+@@ -79,6 +80,8 @@
+     void themeColorDidChange();
+     void pageScaleFactorDidChange();
+ 
++    WebKit::PinchZoom& pinchZoom();
++
+ #if ENABLE(FULLSCREEN_API)
+     bool isFullScreen() const;
+     void willEnterFullScreen(CompletionHandler<void(bool)>&&);
+@@ -143,6 +146,7 @@
+ #endif
+     WebKit::InputMethodFilter m_inputMethodFilter;
+     WebKit::KeyAutoRepeatHandler m_keyAutoRepeatHandler;
++    RefPtr<WebKit::PinchZoom> m_pinchZoom;
+ };
+ 
+ } // namespace WKWPE
+--- a/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.cpp
++++ b/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.cpp
+@@ -189,7 +189,7 @@
+ #endif
+ }
+ 
+-#if PLATFORM(GTK)
++#if PLATFORM(GTK) || PLATFORM(WPE)
+ void DrawingAreaProxyCoordinatedGraphics::adjustTransientZoom(double scale, FloatPoint originInLayerForPageScale, FloatPoint)
+ {
+     send(Messages::DrawingArea::AdjustTransientZoom(scale, originInLayerForPageScale));
+--- a/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.h
++++ b/Source/WebKit/UIProcess/CoordinatedGraphics/DrawingAreaProxyCoordinatedGraphics.h
+@@ -75,7 +75,7 @@
+     std::optional<WebCore::FramesPerSecond> displayNominalFramesPerSecond() override;
+ #endif
+ 
+-#if PLATFORM(GTK)
++#if PLATFORM(GTK) || PLATFORM(WPE)
+     void adjustTransientZoom(double scale, WebCore::FloatPoint originInLayerForPageScale, WebCore::FloatPoint originInVisibleRect) override;
+     void commitTransientZoom(double scale, WebCore::FloatPoint originInLayerForPageScale) override;
+ #endif
+--- a/Source/WebKit/UIProcess/WebPageProxy.cpp
++++ b/Source/WebKit/UIProcess/WebPageProxy.cpp
+@@ -4799,7 +4799,7 @@
+ }
+ #endif
+ 
+-#if PLATFORM(IOS_FAMILY)
++#if PLATFORM(IOS_FAMILY) || PLATFORM(WPE)
+ void WebPageProxy::handleWheelEventWithoutScrolling(const WebWheelEvent& event, CompletionHandler<void(bool)>&& completionHandler)
+ {
+     if (!m_mainFrame) {
+--- a/Source/WebKit/UIProcess/WebPageProxy.h
++++ b/Source/WebKit/UIProcess/WebPageProxy.h
+@@ -2620,7 +2620,7 @@
+ 
+     bool isServiceWorkerPage() const { return m_isServiceWorkerPage; }
+ 
+-#if PLATFORM(IOS_FAMILY)
++#if PLATFORM(IOS_FAMILY) || PLATFORM(WPE)
+     void handleWheelEventWithoutScrolling(const WebWheelEvent&, CompletionHandler<void(bool)>&&);
+     void sendWheelEventWithoutScrolling(WebCore::FrameIdentifier, const WebWheelEvent&, CompletionHandler<void(bool)>&&);
+ #endif
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/DrawingAreaCoordinatedGraphicsGLib.cpp
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/DrawingAreaCoordinatedGraphicsGLib.cpp
+@@ -300,9 +300,50 @@
+     m_renderer->setNeedsDisplay();
+     m_renderer->scheduleRenderingUpdate();
+ }
++#endif
+ 
++#if PLATFORM(WPE)
++// GTK's UI process sends the scale of the page and the origin of its layer. WPE's sends what the fingers did since they started
++// (the magnification, and where they're in the view) and the rest is known here, without asking for it first.
++void DrawingAreaCoordinatedGraphics::updateTransientZoom(double magnification, FloatPoint position)
++{
++    static constexpr double maximumScale = 5;
++
++    Ref webPage = m_webPage;
++    double minimumScale = webPage->viewScaleFactor();
++
++    // Step by step: past the limits, it reacts at once when the fingers go back.
++    m_transientZoomScale = std::clamp(m_transientZoomScale * magnification / m_transientZoomMagnification,
++        std::min(minimumScale, m_transientZoomInitialScale), std::max(maximumScale * minimumScale, m_transientZoomInitialScale));
++    m_transientZoomMagnification = magnification;
++
++    // What was under the fingers follows them.
++    m_transientZoomLayerOrigin = m_transientZoomInitialOrigin + toFloatSize(m_transientZoomInitialPosition);
++    m_transientZoomLayerOrigin.scale(1 - m_transientZoomScale / m_transientZoomInitialScale);
++    m_transientZoomLayerOrigin.move(position - m_transientZoomInitialPosition);
++}
++
++void DrawingAreaCoordinatedGraphics::cancelTransientZoom()
++{
++    if (!m_transientZoom)
++        return;
++
++    // The rest of the pinch is ignored.
++    m_transientZoom = false;
++    m_transientZoomCancelled = true;
++    if (m_renderer)
++        m_renderer->cancelTransientZoom();
++}
++#endif
++
++#if PLATFORM(GTK) || PLATFORM(WPE)
+ void DrawingAreaCoordinatedGraphics::adjustTransientZoom(double scale, FloatPoint origin)
+ {
++#if PLATFORM(WPE)
++    if (m_transientZoomCancelled)
++        return;
++#endif
++
+     if (!m_transientZoom) {
+         RefPtr frameView = protect(m_webPage)->localMainFrameView();
+         if (!frameView)
+@@ -312,8 +353,21 @@
+ 
+         m_transientZoom = true;
+         m_transientZoomInitialOrigin = unobscuredContentRect.location();
++#if PLATFORM(WPE)
++        auto insets = frameView->obscuredContentInsets();
++        m_transientZoomInitialPosition = origin - FloatSize(insets.left(), insets.top());
++        m_transientZoomInitialScale = m_transientZoomScale = protect(m_webPage)->totalScaleFactor();
++        m_transientZoomMagnification = 1;
++        m_transientZoomInsets = FloatSize(insets.left(), insets.top());
++#endif
+     }
+ 
++#if PLATFORM(WPE)
++    updateTransientZoom(scale, origin - m_transientZoomInsets);
++    scale = m_transientZoomScale;
++    origin = m_transientZoomLayerOrigin;
++#endif
++
+     if (m_renderer) {
+         FloatPoint unscrolledOrigin(origin);
+         unscrolledOrigin.moveBy(-m_transientZoomInitialOrigin);
+@@ -323,6 +377,18 @@
+ 
+ void DrawingAreaCoordinatedGraphics::commitTransientZoom(double scale, FloatPoint origin, CompletionHandler<void()>&& completionHandler)
+ {
++#if PLATFORM(WPE)
++    m_transientZoomCancelled = false;
++    if (!m_transientZoom) {
++        completionHandler();
++        return;
++    }
++
++    updateTransientZoom(scale, origin - m_transientZoomInsets);
++    scale = m_transientZoomScale;
++    origin = m_transientZoomLayerOrigin;
++#endif
++
+     if (m_renderer) {
+         FloatPoint unscrolledOrigin(origin);
+         unscrolledOrigin.moveBy(-m_transientZoomInitialOrigin);
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/DrawingAreaCoordinatedGraphicsGLib.h
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/DrawingAreaCoordinatedGraphicsGLib.h
+@@ -107,6 +107,9 @@
+ 
+ #if PLATFORM(GTK)
+     void didDiscardBackingStore() override;
++#endif
++
++#if PLATFORM(GTK) || PLATFORM(WPE)
+     void adjustTransientZoom(double scale, WebCore::FloatPoint origin) override;
+     void commitTransientZoom(double scale, WebCore::FloatPoint origin, CompletionHandler<void()>&&) override;
+ #endif
+@@ -132,10 +135,22 @@
+ 
+     bool m_supportsAsyncScrolling { true };
+ 
+-#if PLATFORM(GTK)
++#if PLATFORM(GTK) || PLATFORM(WPE)
+     bool m_transientZoom { false };
+     WebCore::FloatPoint m_transientZoomInitialOrigin;
+ #endif
++#if PLATFORM(WPE)
++    void cancelTransientZoom() override;
++    void updateTransientZoom(double magnification, WebCore::FloatPoint);
++
++    bool m_transientZoomCancelled { false };
++    double m_transientZoomInitialScale { 1 };
++    double m_transientZoomScale { 1 };
++    double m_transientZoomMagnification { 1 };
++    WebCore::FloatPoint m_transientZoomInitialPosition;
++    WebCore::FloatSize m_transientZoomInsets;
++    WebCore::FloatPoint m_transientZoomLayerOrigin;
++#endif
+ 
+     Vector<IPC::AsyncReplyID> m_pendingAfterDrawCallbackIDs;
+ };
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/FrameRenderer.h
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/FrameRenderer.h
+@@ -73,9 +73,10 @@
+     virtual void foreachRegionInDamageHistoryForTesting(Function<void(const WebCore::Region&)>&&) const = 0;
+ #endif
+ 
+-#if PLATFORM(GTK)
++#if PLATFORM(GTK) || PLATFORM(WPE)
+     virtual void adjustTransientZoom(double, WebCore::FloatPoint, WebCore::FloatPoint) = 0;
+     virtual void commitTransientZoom(double, WebCore::FloatPoint, WebCore::FloatPoint) = 0;
++    virtual void cancelTransientZoom() { }
+ #endif
+ 
+     virtual void releaseMemory(WTF::Critical) = 0;
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/LayerTreeHost.cpp
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/LayerTreeHost.cpp
+@@ -187,7 +187,7 @@
+         m_overlayCompositingLayer->flushCompositingState(visibleContentsRect());
+ 
+     OptionSet<FinalizeRenderingUpdateFlags> flags;
+-#if PLATFORM(GTK)
++#if PLATFORM(GTK) || PLATFORM(WPE)
+     if (!m_transientZoom)
+         flags.add(FinalizeRenderingUpdateFlags::ApplyScrollingTreeLayerPositions);
+ #else
+@@ -202,7 +202,7 @@
+         rootLayer.setSize(page->size());
+     }
+ 
+-#if PLATFORM(GTK)
++#if PLATFORM(GTK) || PLATFORM(WPE)
+     // If we have an active transient zoom, we want the zoom to win over any changes
+     // that WebCore makes to the relevant layers, so re-apply our changes after flushing.
+     if (m_transientZoom)
+@@ -469,7 +469,7 @@
+     WTFEmitSignpost(this, RequestCompositionForRenderingUpdate);
+ }
+ 
+-#if PLATFORM(GTK)
++#if PLATFORM(GTK) || PLATFORM(WPE)
+ FloatPoint LayerTreeHost::constrainTransientZoomOrigin(double scale, FloatPoint origin) const
+ {
+     Ref webPage = m_webPage;
+@@ -500,7 +500,7 @@
+ CoordinatedPlatformLayer* LayerTreeHost::layerForTransientZoom() const
+ {
+     auto* frameView = protect(m_webPage)->localMainFrameView();
+-    if (!frameView)
++    if (!frameView || !frameView->renderView() || !frameView->renderView()->layer())
+         return nullptr;
+ 
+     RenderLayerBacking* renderViewBacking = frameView->renderView()->layer()->backing();
+@@ -519,6 +519,8 @@
+     // FIXME: Scrollbars should stay in-place and change height while zooming.
+     FloatPoint constrainedOrigin = constrainTransientZoomOrigin(scale, origin);
+     auto* zoomLayer = layerForTransientZoom();
++    if (!zoomLayer)
++        return;
+ 
+     TransformationMatrix transform;
+     transform.translate(constrainedOrigin.x(), constrainedOrigin.y());
+@@ -552,9 +554,10 @@
+         TransformationMatrix finalTransform;
+         finalTransform.scale(scale);
+ 
+-        auto* zoomLayer = layerForTransientZoom();
+-        Locker locker { zoomLayer->lock() };
+-        zoomLayer->setTransform(finalTransform);
++        if (auto* zoomLayer = layerForTransientZoom()) {
++            Locker locker { zoomLayer->lock() };
++            zoomLayer->setTransform(finalTransform);
++        }
+     }
+ 
+     m_transientZoom = false;
+@@ -564,6 +567,13 @@
+     Ref webPage = m_webPage;
+     webPage->scalePage(scale / webPage->viewScaleFactor(), roundedIntPoint(-unscrolledOrigin));
+ }
++
++void LayerTreeHost::cancelTransientZoom()
++{
++    m_transientZoom = false;
++    m_transientZoomScale = 1;
++    m_transientZoomOrigin = FloatPoint();
++}
+ #endif
+ 
+ #if PLATFORM(WPE) && ENABLE(WPE_PLATFORM) && (USE(GBM) || OS(ANDROID))
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/LayerTreeHost.h
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/LayerTreeHost.h
+@@ -127,9 +127,10 @@
+     void resetDamageHistoryForTesting() override;
+     void foreachRegionInDamageHistoryForTesting(Function<void(const WebCore::Region&)>&&) const override;
+ #endif
+-#if PLATFORM(GTK)
++#if PLATFORM(GTK) || PLATFORM(WPE)
+     void adjustTransientZoom(double, WebCore::FloatPoint, WebCore::FloatPoint) override;
+     void commitTransientZoom(double, WebCore::FloatPoint, WebCore::FloatPoint) override;
++    void cancelTransientZoom() override;
+ 
+     WebCore::FloatPoint constrainTransientZoomOrigin(double, WebCore::FloatPoint) const;
+     WebCore::CoordinatedPlatformLayer* layerForTransientZoom() const;
+@@ -154,7 +155,7 @@
+     std::unique_ptr<WebCore::SkiaPaintingEngine> m_skiaPaintingEngine;
+     HashMap<uint64_t, Ref<WebCore::CoordinatedImageBackingStore>> m_imageBackingStores;
+ 
+-#if PLATFORM(GTK)
++#if PLATFORM(GTK) || PLATFORM(WPE)
+     bool m_transientZoom { false };
+     double m_transientZoomScale { 1 };
+     WebCore::FloatPoint m_transientZoomOrigin;
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.cpp
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.cpp
+@@ -367,7 +367,7 @@
+ }
+ #endif
+ 
+-#if PLATFORM(GTK)
++#if PLATFORM(GTK) || PLATFORM(WPE)
+ void NonCompositedFrameRenderer::adjustTransientZoom(double scale, FloatPoint, FloatPoint unscrolledOrigin)
+ {
+     Ref webPage = m_webPage;
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.h
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/NonCompositedFrameRenderer.h
+@@ -73,7 +73,7 @@
+     void resetDamageHistoryForTesting() override;
+     void foreachRegionInDamageHistoryForTesting(Function<void(const WebCore::Region&)>&&) const override;
+ #endif
+-#if PLATFORM(GTK)
++#if PLATFORM(GTK) || PLATFORM(WPE)
+     void adjustTransientZoom(double, WebCore::FloatPoint, WebCore::FloatPoint) override;
+     void commitTransientZoom(double, WebCore::FloatPoint, WebCore::FloatPoint) override;
+ #endif
+--- a/Source/WebKit/WebProcess/WebPage/DrawingArea.h
++++ b/Source/WebKit/WebProcess/WebPage/DrawingArea.h
+@@ -187,6 +187,11 @@
+     virtual void dispatchPendingCallbacksAfterEnsuringDrawing() = 0;
+ #endif
+ 
++#if PLATFORM(WPE)
++    // Another page was loaded while pinching.
++    virtual void cancelTransientZoom() { }
++#endif
++
+ #if ENABLE(DAMAGE_TRACKING)
+     virtual void resetDamageHistoryForTesting() { }
+     virtual void foreachRegionInDamageHistoryForTesting(Function<void(const WebCore::Region&)>&&) const { }
+@@ -247,7 +252,7 @@
+     virtual void dispatchAfterEnsuringDrawing(IPC::AsyncReplyID) = 0;
+ #endif
+ 
+-#if PLATFORM(COCOA) || PLATFORM(GTK)
++#if PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE)
+     virtual void adjustTransientZoom(double scale, WebCore::FloatPoint origin) { }
+     virtual void commitTransientZoom(double scale, WebCore::FloatPoint origin, CompletionHandler<void()>&&) { }
+ #endif
+--- a/Source/WebKit/WebProcess/WebPage/DrawingArea.messages.in
++++ b/Source/WebKit/WebProcess/WebPage/DrawingArea.messages.in
+@@ -57,7 +57,7 @@
+     UpdateGeometryWC(uint64_t backingStoreStateID, WebCore::IntSize viewSize, float deviceScaleFactor, float intrinsicDeviceScaleFactor)
+ #endif
+ 
+-#if PLATFORM(COCOA) || PLATFORM(GTK)
++#if PLATFORM(COCOA) || PLATFORM(GTK) || PLATFORM(WPE)
+     AdjustTransientZoom(double scale, WebCore::FloatPoint origin)
+     CommitTransientZoom(double scale, WebCore::FloatPoint origin) -> ()
+ #endif
+--- a/Source/WebKit/WebProcess/WebPage/WebPage.cpp
++++ b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
+@@ -4192,10 +4192,11 @@
+     return { result, handling };
+ }
+ 
+-#if PLATFORM(IOS_FAMILY)
++#if PLATFORM(IOS_FAMILY) || PLATFORM(WPE)
+ void WebPage::dispatchWheelEventWithoutScrolling(FrameIdentifier frameID, const WebWheelEvent& wheelEvent, CompletionHandler<void(bool, std::optional<RemoteUserInputEventData>)>&& completionHandler)
+ {
+-#if ENABLE(KINETIC_SCROLLING)
++    // In WPE these are pinches: whether the last scroll could be prevented has nothing to do with them.
++#if ENABLE(KINETIC_SCROLLING) && !PLATFORM(WPE)
+     RefPtr frame = WebProcess::singleton().webFrame(frameID);
+     RefPtr localFrame = frame ? frame->coreLocalFrame() : nullptr;
+     auto gestureState = localFrame ? localFrame->eventHandler().wheelScrollGestureState() : std::nullopt;
+@@ -8181,6 +8182,13 @@
+     if (frame->coreLocalFrame()->loader().previousURL().isValid())
+         reportUsedFeatures();
+ 
++#if PLATFORM(WPE)
++    if (frame->isMainFrame()) {
++        if (RefPtr drawingArea = m_drawingArea)
++            drawingArea->cancelTransientZoom();
++    }
++#endif
++
+     // Only restore the scale factor for standard frame loads (of the main frame).
+     if (frame->coreLocalFrame()->loader().loadType() == FrameLoadType::Standard) {
+         RefPtr page = frame->coreLocalFrame()->page();
+--- a/Source/WebKit/WebProcess/WebPage/WebPage.h
++++ b/Source/WebKit/WebProcess/WebPage/WebPage.h
+@@ -2012,7 +2012,7 @@
+ 
+     void didAddOrRemoveViewportConstrainedObjects();
+ 
+-#if PLATFORM(IOS_FAMILY)
++#if PLATFORM(IOS_FAMILY) || PLATFORM(WPE)
+     void dispatchWheelEventWithoutScrolling(WebCore::FrameIdentifier, const WebWheelEvent&, CompletionHandler<void(bool, std::optional<WebCore::RemoteUserInputEventData>)>&&);
+ #endif
+ 
+--- a/Source/WebKit/WebProcess/WebPage/WebPage.messages.in
++++ b/Source/WebKit/WebProcess/WebPage/WebPage.messages.in
+@@ -824,7 +824,7 @@
+ 
+     HandleWheelEvent(WebCore::FrameIdentifier frameID, WebKit::WebWheelEvent event, OptionSet<WebCore::WheelEventProcessingSteps> processingSteps, std::optional<bool> willStartSwipe) -> (std::optional<WebCore::ScrollingNodeID> scrollingNodeID, enum:uint8_t std::optional<WebCore::WheelScrollGestureState> gestureState, bool handled, struct std::optional<WebCore::RemoteUserInputEventData> remoteUserInputEventData)
+ 
+-#if PLATFORM(IOS_FAMILY)
++#if PLATFORM(IOS_FAMILY) || PLATFORM(WPE)
+     DispatchWheelEventWithoutScrolling(WebCore::FrameIdentifier frameID, WebKit::WebWheelEvent event) -> (bool defaultPrevented, struct std::optional<WebCore::RemoteUserInputEventData> remoteUserInputEventData)
+ #endif
+ 
+--- /dev/null
++++ b/Source/WebKit/UIProcess/wpe/PinchZoom.h
+@@ -0,0 +1,67 @@
++/*
++ * Copyright (C) 2026 Eduardo Hopperdietzel
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
++ */
++
++#pragma once
++
++#include <WebCore/FloatPoint.h>
++#include <wtf/RefCountedAndCanMakeWeakPtr.h>
++#include <wtf/WeakPtr.h>
++
++namespace WebKit {
++
++class WebPageProxy;
++
++// Pinches of a touchpad. Like in other browsers, the page is first offered a wheel event with the control key, so the ones
++// with a zoom of their own (e.g. maps) use it. If it isn't prevented, the pinch zooms the page around the fingers.
++class PinchZoom final : public RefCountedAndCanMakeWeakPtr<PinchZoom> {
++public:
++    static Ref<PinchZoom> create(WebPageProxy&);
++
++    // The scale is relative to the beginning of the pinch, and the position is in the view.
++    void update(double scale, WebCore::FloatPoint);
++    void end();
++
++    // The page was replaced by another one: what's left of the pinch isn't for it.
++    void pageDidChange();
++
++private:
++    explicit PinchZoom(WebPageProxy&);
++
++    enum class State : uint8_t {
++        Idle,
++        Offered, // Waits for the answer of the page
++        Page, // It handles the pinch
++        Zooming,
++        Ignored
++    };
++
++    void offer();
++    void offered(bool prevented);
++    void zoom();
++    void commit();
++
++    WeakPtr<WebPageProxy> m_page;
++    State m_state { State::Idle };
++    bool m_ended { false };
++    double m_scale { 1 };
++    double m_offeredScale { 1 };
++    WebCore::FloatPoint m_position;
++    uint64_t m_gesture { 0 };
++};
++
++} // namespace WebKit
+--- /dev/null
++++ b/Source/WebKit/UIProcess/wpe/PinchZoom.cpp
+@@ -0,0 +1,163 @@
++/*
++ * Copyright (C) 2026 Eduardo Hopperdietzel
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin Street, Fifth Floor, Boston, MA  02110-1301  USA
++ */
++
++#include "config.h"
++#include "PinchZoom.h"
++
++#include "DrawingAreaProxy.h"
++#include "WebEventModifier.h"
++#include "WebPageProxy.h"
++#include "WebWheelEvent.h"
++#include <cmath>
++#include <wtf/MonotonicTime.h>
++
++namespace WebKit {
++using namespace WebCore;
++
++Ref<PinchZoom> PinchZoom::create(WebPageProxy& page)
++{
++    return adoptRef(*new PinchZoom(page));
++}
++
++PinchZoom::PinchZoom(WebPageProxy& page)
++    : m_page(page)
++{
++}
++
++void PinchZoom::update(double scale, FloatPoint position)
++{
++    // The previous pinch ended before the page answered.
++    if (m_state == State::Offered && m_ended)
++        return;
++
++    if (m_state == State::Idle) {
++        // The fingers have only moved.
++        if (scale == 1)
++            return;
++
++        m_offeredScale = 1;
++        m_ended = false;
++        m_gesture++;
++    }
++
++    m_scale = scale;
++    m_position = position;
++
++    switch (m_state) {
++    case State::Idle:
++        m_state = State::Offered;
++        offer();
++        break;
++    case State::Page:
++        offer();
++        break;
++    case State::Zooming:
++        zoom();
++        break;
++    case State::Offered:
++    case State::Ignored:
++        break;
++    }
++}
++
++void PinchZoom::end()
++{
++    switch (m_state) {
++    case State::Offered:
++        m_ended = true;
++        return;
++    case State::Zooming:
++        commit();
++        break;
++    case State::Idle:
++    case State::Page:
++    case State::Ignored:
++        break;
++    }
++
++    m_state = State::Idle;
++}
++
++void PinchZoom::pageDidChange()
++{
++    if (m_state == State::Idle)
++        return;
++
++    m_state = m_state == State::Offered && m_ended ? State::Idle : State::Ignored;
++    m_gesture++;
++}
++
++void PinchZoom::offer()
++{
++    RefPtr page = m_page.get();
++    if (!page)
++        return;
++
++    // The same delta as in Chromium, which is what pages expect.
++    FloatSize delta { 0, static_cast<float>(100 * std::log(m_scale / m_offeredScale)) };
++    m_offeredScale = m_scale;
++
++    auto position = roundedIntPoint(m_position);
++    WebWheelEvent event({ WebEventType::Wheel, { WebEventModifier::ControlKey }, MonotonicTime::now() }, position, position, delta, delta,
++        WebWheelEvent::Granularity::ScrollByPixelWheelEvent, WebWheelEvent::Phase::None, WebWheelEvent::Phase::None, true);
++
++    page->handleWheelEventWithoutScrolling(event, [weakThis = WeakPtr { *this }, gesture = m_gesture](bool prevented) {
++        RefPtr protectedThis = weakThis.get();
++        if (protectedThis && protectedThis->m_gesture == gesture)
++            protectedThis->offered(prevented);
++    });
++}
++
++void PinchZoom::offered(bool prevented)
++{
++    // Only the first answer decides.
++    if (m_state != State::Offered)
++        return;
++
++    if (prevented) {
++        // What the fingers did in the meantime.
++        if (m_scale != m_offeredScale)
++            offer();
++        m_state = m_ended ? State::Idle : State::Page;
++        return;
++    }
++
++    m_state = State::Zooming;
++    zoom();
++
++    if (m_ended)
++        end();
++}
++
++void PinchZoom::zoom()
++{
++    if (RefPtr page = m_page.get()) {
++        if (RefPtr drawingArea = page->drawingArea())
++            drawingArea->adjustTransientZoom(m_scale, m_position, m_position);
++    }
++}
++
++void PinchZoom::commit()
++{
++    if (RefPtr page = m_page.get()) {
++        if (RefPtr drawingArea = page->drawingArea())
++            drawingArea->commitTransientZoom(m_scale, m_position);
++    }
++}
++
++} // namespace WebKit

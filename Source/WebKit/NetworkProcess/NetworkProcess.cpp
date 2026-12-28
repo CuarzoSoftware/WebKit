@@ -3035,9 +3035,27 @@ void NetworkProcess::getPendingPushMessages(PAL::SessionID, CompletionHandler<vo
     callback({ });
 }
 
+#if PLATFORM(WPE)
+void NetworkProcess::processPushMessage(PAL::SessionID sessionID, WebPushMessage&& pushMessage, PushPermissionState, bool, CompletionHandler<void(bool, std::optional<WebCore::NotificationPayload>&&)>&& callback)
+{
+    CheckedPtr session = networkSession(sessionID);
+    if (!session) {
+        callback(false, std::nullopt);
+        return;
+    }
+
+    // The app already checked that the site may send them.
+    Ref server = session->ensureSWServer();
+    ServiceWorkerRegistrationKey key { SecurityOriginData::fromURL(pushMessage.registrationURL), URL { pushMessage.registrationURL } };
+    server->processPushMessage(WTF::move(pushMessage.pushData), std::nullopt, WTF::move(pushMessage.registrationURL), [server, key = WTF::move(key), callback = WTF::move(callback)](bool shown, std::optional<WebCore::NotificationPayload>&&) mutable {
+        // Without a service worker nobody handles it.
+        callback(shown && server->getRegistration(key), std::nullopt);
+    });
+#else
 void NetworkProcess::processPushMessage(PAL::SessionID, WebPushMessage&&, PushPermissionState, bool, CompletionHandler<void(bool, std::optional<WebCore::NotificationPayload>&&)>&& callback)
 {
     callback(false, std::nullopt);
+#endif
 }
 
 #endif // ENABLE(WEB_PUSH_NOTIFICATIONS)

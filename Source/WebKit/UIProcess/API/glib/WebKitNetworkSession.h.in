@@ -122,6 +122,68 @@ WEBKIT_API WebKitDownload *
 webkit_network_session_download_uri                              (WebKitNetworkSession         *session,
                                                                   const char                   *uri);
 
+#if PLATFORM(WPE)
+#define WEBKIT_TYPE_PUSH_REQUEST (webkit_push_request_get_type())
+
+typedef struct _WebKitPushRequest WebKitPushRequest;
+
+/**
+ * WebKitPushRequestType:
+ * @WEBKIT_PUSH_REQUEST_SUBSCRIBE: A subscription to get messages, a new one or the one there is with the same key.
+ * @WEBKIT_PUSH_REQUEST_UNSUBSCRIBE: To end the subscription.
+ * @WEBKIT_PUSH_REQUEST_GET_SUBSCRIPTION: Which is the subscription, if there's one.
+ *
+ * What a site asks to the push service.
+ */
+typedef enum {
+    WEBKIT_PUSH_REQUEST_SUBSCRIBE,
+    WEBKIT_PUSH_REQUEST_UNSUBSCRIBE,
+    WEBKIT_PUSH_REQUEST_GET_SUBSCRIPTION,
+} WebKitPushRequestType;
+
+WEBKIT_API GType
+webkit_push_request_get_type                                     (void);
+
+WEBKIT_API WebKitPushRequest *
+webkit_push_request_ref                                          (WebKitPushRequest            *request);
+
+WEBKIT_API void
+webkit_push_request_unref                                        (WebKitPushRequest            *request);
+
+WEBKIT_API WebKitPushRequestType
+webkit_push_request_get_request_type                             (WebKitPushRequest            *request);
+
+WEBKIT_API const char *
+webkit_push_request_get_scope                                    (WebKitPushRequest            *request);
+
+WEBKIT_API const char *
+webkit_push_request_get_application_server_key                   (WebKitPushRequest            *request);
+
+WEBKIT_API void
+webkit_push_request_finish                                       (WebKitPushRequest            *request,
+                                                                  const char                   *endpoint,
+                                                                  const char                   *application_server_key,
+                                                                  const char                   *p256dh,
+                                                                  const char                   *auth);
+
+WEBKIT_API void
+webkit_push_request_fail                                         (WebKitPushRequest            *request,
+                                                                  const char                   *message);
+
+WEBKIT_API void
+webkit_network_session_deliver_push_message                      (WebKitNetworkSession         *session,
+                                                                  const char                   *scope,
+                                                                  GBytes                       *data,
+                                                                  GCancellable                 *cancellable,
+                                                                  GAsyncReadyCallback           callback,
+                                                                  gpointer                      user_data);
+
+WEBKIT_API gboolean
+webkit_network_session_deliver_push_message_finish               (WebKitNetworkSession         *session,
+                                                                  GAsyncResult                 *result,
+                                                                  GError                      **error);
+#endif
+
 G_END_DECLS
 
 #endif

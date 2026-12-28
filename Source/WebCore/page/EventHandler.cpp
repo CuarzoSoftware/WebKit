@@ -3632,8 +3632,13 @@ HandleUserInputEventResult EventHandler::handleWheelEventInternal(const Platform
                 if (auto wheelEventDataForRemoteFrame = userInputEventDataForRemoteFrame(remoteSubframe.get(), result.doublePointInInnerNodeFrame()))
                     return *wheelEventDataForRemoteFrame;
             } else if (RefPtr widget = widgetForElement(*element)) {
-                if (passWheelEventToWidget(event, *widget, processingSteps))
-                    return completeWidgetWheelEvent(event, widget, scrollableArea);
+                if (RefPtr subframeView = dynamicDowncast<LocalFrameView>(*widget)) {
+                    auto [subframeResult, subframeHandling] = subframeView->frame().eventHandler().handleWheelEvent(event, processingSteps);
+                    if (subframeHandling.contains(EventHandling::DefaultPrevented))
+                        handling.add(EventHandling::DefaultPrevented);
+                    if (subframeResult.wasHandled())
+                        return completeWidgetWheelEvent(event, widget, scrollableArea);
+                }
             }
         }
 

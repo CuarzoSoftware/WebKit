@@ -29,6 +29,7 @@
 #include "InputMethodFilter.h"
 #include "KeyAutoRepeatHandler.h"
 #include "PageClientImpl.h"
+#include "PinchZoom.h"
 #include "WebFullScreenManagerProxy.h"
 #include "WebPageProxy.h"
 #include <WebCore/ActivityState.h>
@@ -78,6 +79,8 @@ public:
 
     void themeColorDidChange();
     void pageScaleFactorDidChange();
+
+    WebKit::PinchZoom& pinchZoom();
 
 #if ENABLE(FULLSCREEN_API)
     bool isFullScreen() const;
@@ -143,6 +146,7 @@ protected:
 #endif
     WebKit::InputMethodFilter m_inputMethodFilter;
     WebKit::KeyAutoRepeatHandler m_keyAutoRepeatHandler;
+    RefPtr<WebKit::PinchZoom> m_pinchZoom;
 };
 
 } // namespace WKWPE

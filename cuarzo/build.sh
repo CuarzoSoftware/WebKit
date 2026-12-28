@@ -16,9 +16,13 @@ SRC=/cz-webkit # In the container: always the same, so after moving the repo mos
 podman image exists $IMAGE || podman build -t $IMAGE -f "$ROOT/cuarzo/Containerfile" "$ROOT/cuarzo"
 mkdir -p "$ROOT/.ccache" "$ROOT/build" "$ROOT/install"
 
-podman run --rm --name cz-webkit-build --security-opt label=disable --pids-limit=-1 \
-    -v "$ROOT:$SRC" -v "$ROOT/install:$ROOT/install" -w $SRC \
-    -e CCACHE_DIR=$SRC/.ccache -e CCACHE_SLOPPINESS=pch_defines,time_macros -e CC=clang -e CXX=clang++ $IMAGE bash -ec "
+run() {
+    podman run --rm --name cz-webkit-build --security-opt label=disable --pids-limit=-1 \
+        -v "$ROOT:$SRC" -v "$ROOT/install:$ROOT/install" -w $SRC \
+        -e CCACHE_DIR=$SRC/.ccache -e CCACHE_SLOPPINESS=pch_defines,time_macros -e CC=clang -e CXX=clang++ $IMAGE bash -ec "$1"
+}
+
+run "
 if [ ! -f build/build.ninja ] || [ cuarzo/build.sh -nt build/build.ninja ] || [ cuarzo/options -nt build/build.ninja ] ||
    ! grep -qxF 'CMAKE_INSTALL_PREFIX:PATH=$ROOT/install' build/CMakeCache.txt; then
     cmake -S . -B build -G Ninja \
@@ -30,10 +34,19 @@ if [ ! -f build/build.ninja ] || [ cuarzo/build.sh -nt build/build.ninja ] || [ 
         -DCMAKE_SHARED_LINKER_FLAGS=-fuse-ld=lld -DCMAKE_EXE_LINKER_FLAGS=-fuse-ld=lld
 fi
 nice ninja -C build -j$JOBS
+"
+
+# What's running would crash if its files were replaced
+if grep -lsF "$ROOT/install/" /proc/[0-9]*/maps > /dev/null; then
+    echo "WebKit is built, but not installed: it's in use. Close the apps that show web pages (Voyager, Mail) and run this again."
+    exit 1
+fi
+
+run "
 nice ninja -C build install
 
 # Few distributions have librice: it goes with WebKit
-cp -a /usr/lib64/librice-*.so* install/lib64/
+cp -a --remove-destination /usr/lib64/librice-*.so* install/lib64/
 
 # WebKit's headers include libsoup's: also installed, so apps are built without its development package
 cp -r /usr/include/libsoup-3.0 install/include/

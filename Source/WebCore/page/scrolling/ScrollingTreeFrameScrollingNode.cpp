@@ -95,7 +95,9 @@ bool ScrollingTreeFrameScrollingNode::commitStateBeforeChildren(const ScrollingS
     if (state->hasChangedProperty(ScrollingStateNode::Property::OverrideVisualViewportSize))
         m_overrideVisualViewportSize = state->overrideVisualViewportSize();
 
-    if (state->hasChangedProperty(ScrollingStateNode::Property::LayoutViewport)) {
+    // With a new scroll position in this commit (as when the scale of the page changes), it's updated when that's applied: with the
+    // old position and the new scale it would be moved to where nothing is seen.
+    if (state->hasChangedProperty(ScrollingStateNode::Property::LayoutViewport) && !state->hasChangedProperty(ScrollingStateNode::Property::RequestedScrollPosition)) {
         // This requires that minLayoutViewportOrigin and maxLayoutViewportOrigin have been updated.
         updateViewportForCurrentScrollPosition({ });
     }

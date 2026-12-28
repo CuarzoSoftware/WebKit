@@ -29,7 +29,9 @@
 #include "AuthenticationChallengeProxy.h"
 #include "AuthenticationDecisionListener.h"
 #include "BackgroundFetchChange.h"
+#include <WebCore/ExceptionData.h>
 #include <WebCore/NotificationData.h>
+#include <WebCore/PushSubscriptionData.h>
 #include <wtf/CompletionHandler.h>
 #include <wtf/Seconds.h>
 #include <wtf/TZoneMallocInlines.h>
@@ -65,6 +67,23 @@ public:
     {
         challenge->listener().completeChallenge(AuthenticationChallengeDisposition::PerformDefaultHandling);
     }
+
+#if PLATFORM(WPE)
+    virtual void subscribeToPushService(const URL&, Vector<uint8_t>&&, CompletionHandler<void(Expected<WebCore::PushSubscriptionData, WebCore::ExceptionData>&&)>&& completionHandler)
+    {
+        completionHandler(makeUnexpected(WebCore::ExceptionData { WebCore::ExceptionCode::AbortError, "No push service"_s }));
+    }
+
+    virtual void unsubscribeFromPushService(const URL&, CompletionHandler<void(Expected<bool, WebCore::ExceptionData>&&)>&& completionHandler)
+    {
+        completionHandler(false);
+    }
+
+    virtual void getPushSubscription(const URL&, CompletionHandler<void(Expected<std::optional<WebCore::PushSubscriptionData>, WebCore::ExceptionData>&&)>&& completionHandler)
+    {
+        completionHandler(std::optional<WebCore::PushSubscriptionData> { });
+    }
+#endif
 
     virtual void openWindowFromServiceWorker(const String&, const WebCore::SecurityOriginData&, CompletionHandler<void(WebPageProxy*)>&& completionHandler)
     {

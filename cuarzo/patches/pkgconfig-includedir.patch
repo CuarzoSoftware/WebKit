@@ -1,0 +1,44 @@
+--- a/Source/WebKit/wpe/wpe-webkit.pc.in
++++ b/Source/WebKit/wpe/wpe-webkit.pc.in
+@@ -1,7 +1,7 @@
+ prefix=@CMAKE_INSTALL_PREFIX@
+ exec_prefix=${prefix}
+ libdir=@LIB_INSTALL_DIR@
+-includedir=${prefix}/include
++includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+ 
+ Name: WPE WebKit
+ Description: Embeddable Web content engine
+--- a/Source/WebKit/wpe/wpe-web-process-extension.pc.in
++++ b/Source/WebKit/wpe/wpe-web-process-extension.pc.in
+@@ -1,7 +1,7 @@
+ prefix=@CMAKE_INSTALL_PREFIX@
+ exec_prefix=${prefix}
+ libdir=@LIB_INSTALL_DIR@
+-includedir=${prefix}/include
++includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+ 
+ Name: WPE WebKit Web process extensions
+ Description: Embeddable Web content engine - Web process extensions
+--- a/Source/WebKit/WPEPlatform/wpe/headless/wpe-platform-headless.pc.in
++++ b/Source/WebKit/WPEPlatform/wpe/headless/wpe-platform-headless.pc.in
+@@ -1,7 +1,7 @@
+ prefix=@CMAKE_INSTALL_PREFIX@
+ exec_prefix=${prefix}
+ libdir=@LIB_INSTALL_DIR@
+-includedir=${prefix}/include
++includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+ 
+ Name: WPE Headless Platform
+ Description: Headless platform implementation for WPE WebKit
+--- a/Source/WebKit/WPEPlatform/wpe-platform.pc.in
++++ b/Source/WebKit/WPEPlatform/wpe-platform.pc.in
+@@ -1,7 +1,7 @@
+ prefix=@CMAKE_INSTALL_PREFIX@
+ exec_prefix=${prefix}
+ libdir=@LIB_INSTALL_DIR@
+-includedir=${prefix}/include
++includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+ moduledir=@WPE_PLATFORM_MODULE_DIR@
+ 
+ Name: WPE Platform

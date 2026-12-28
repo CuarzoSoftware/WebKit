@@ -1,0 +1,227 @@
+--- a/Source/WebKit/UIProcess/API/glib/WebKitWebView.h.in
++++ b/Source/WebKit/UIProcess/API/glib/WebKitWebView.h.in
+@@ -518,6 +518,13 @@
+                                                       WebKitDragOperation        operations);
+ 
+ WEBKIT_API void
++webkit_web_view_set_obscured_content_insets          (WebKitWebView             *web_view,
++                                                      guint                      top,
++                                                      guint                      right,
++                                                      guint                      bottom,
++                                                      guint                      left);
++
++WEBKIT_API void
+ webkit_web_view_drag_leave                           (WebKitWebView             *web_view);
+ 
+ WEBKIT_API void
+--- a/Source/WebKit/UIProcess/API/wpe/WebKitWebViewWPE.cpp
++++ b/Source/WebKit/UIProcess/API/wpe/WebKitWebViewWPE.cpp
+@@ -556,6 +556,28 @@
+ #endif
+ 
+ /**
++ * webkit_web_view_set_obscured_content_insets:
++ * @web_view: a #WebKitWebView
++ * @top: the inset at the top
++ * @right: the inset at the right
++ * @bottom: the inset at the bottom
++ * @left: the inset at the left
++ *
++ * Sets how much of each edge of @web_view is covered by the application, e.g. with a translucent toolbar.
++ *
++ * The page is laid out in what's left, but its contents are also drawn below the covered edges as it's scrolled.
++ */
++void webkit_web_view_set_obscured_content_insets(WebKitWebView* webView, guint top, guint right, guint bottom, guint left)
++{
++    g_return_if_fail(WEBKIT_IS_WEB_VIEW(webView));
++
++    // What's covered shows the background of the page, before it's scrolled there.
++    auto& page = webkitWebViewGetPage(webView);
++    page.setBackgroundExtendsBeyondPage(top || right || bottom || left);
++    page.setObscuredContentInsets({ static_cast<float>(top), static_cast<float>(right), static_cast<float>(bottom), static_cast<float>(left) });
++}
++
++/**
+  * webkit_web_view_get_theme_color:
+  * @web_view: a #WebKitWebView
+  * @color: (out): a #WebKitColor to fill in with the theme color
+--- a/Source/WebKit/WebProcess/WebCoreSupport/WebChromeClient.cpp
++++ b/Source/WebKit/WebProcess/WebCoreSupport/WebChromeClient.cpp
+@@ -1745,6 +1745,13 @@
+ {
+     if (auto* page = m_page.get())
+         page->pageExtendedBackgroundColorDidChange();
++
++#if USE(COORDINATED_GRAPHICS)
++    if (auto* page = m_page.get()) {
++        if (RefPtr drawingArea = page->drawingArea())
++            drawingArea->backgroundColorDidChange();
++    }
++#endif
+ }
+ 
+ void WebChromeClient::sampledPageTopColorChanged() const
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.cpp
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.cpp
+@@ -30,6 +30,7 @@
+ #include "WebPage.h"
+ #include "WebProcess.h"
+ #include <WebCore/BitmapTexture.h>
++#include <WebCore/ColorBlending.h>
+ #include <WebCore/FontRenderOptions.h>
+ #include <WebCore/GLContext.h>
+ #include <WebCore/GLFence.h>
+@@ -995,10 +996,21 @@
+     Ref webPage = m_webPage;
+     const auto& color = webPage->backgroundColor();
+ 
++    // The page doesn't cover the obscured insets until it's scrolled: they get its own background.
++    std::optional<Color> extendedColor;
++    if (RefPtr page = webPage->corePage(); page && !page->obscuredContentInsets().isZero()) {
++        auto pageColor = page->pageExtendedBackgroundColor();
++        extendedColor = pageColor.isOpaque() ? pageColor : blendSourceOver(Color::white, pageColor);
++    }
++
+     bool wasOpaque = this->isOpaque();
+     {
+         Locker locker { m_backgroundColorLock };
+         m_backgroundColor = color;
++        if (m_extendedBackgroundColor != extendedColor) {
++            m_extendedBackgroundColor = extendedColor;
++            m_extendedBackgroundColorChanged = true;
++        }
+     }
+     bool isOpaque = this->isOpaque();
+     if (isOpaque == wasOpaque)
+@@ -1102,12 +1114,30 @@
+     return m_backgroundColor;
+ }
+ 
++bool AcceleratedSurface::takeExtendedBackgroundColorChange()
++{
++    Locker locker { m_backgroundColorLock };
++    return std::exchange(m_extendedBackgroundColorChanged, false);
++}
++
++bool AcceleratedSurface::hasExtendedBackgroundColorChange() const
++{
++    Locker locker { m_backgroundColorLock };
++    return m_extendedBackgroundColorChanged;
++}
++
+ std::optional<SkColor> AcceleratedSurface::skiaClearColor(const OptionSet<WebCore::CompositionReason>& reasons)
+ {
+     const auto backgroundColor = this->backgroundColor();
+     if (backgroundColor && !backgroundColor->isOpaque())
+         return SK_ColorTRANSPARENT;
+ 
++    {
++        Locker locker { m_backgroundColorLock };
++        if (m_extendedBackgroundColor)
++            return SkColor(*m_extendedBackgroundColor);
++    }
++
+     if (reasons.contains(CompositionReason::AsyncScrolling))
+         return backgroundColor ? SkColor(*backgroundColor) : SK_ColorWHITE;
+ 
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.h
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/AcceleratedSurface.h
+@@ -135,6 +135,9 @@
+     void clear(const OptionSet<WebCore::CompositionReason>&);
+ 
+     std::optional<SkColor> skiaClearColor(const OptionSet<WebCore::CompositionReason>&);
++    // Whether the color of what the page doesn't cover, below the obscured insets, changed since the last call.
++    bool takeExtendedBackgroundColorChange();
++    bool hasExtendedBackgroundColorChange() const;
+ 
+ #if ENABLE(DAMAGE_TRACKING)
+     void setDamageUsedForCompositing(bool used) { m_damageTracker.setDamageUsedForCompositing(used); }
+@@ -489,6 +492,8 @@
+ #endif
+     mutable Lock m_backgroundColorLock;
+     std::optional<WebCore::Color> m_backgroundColor WTF_GUARDED_BY_LOCK(m_backgroundColorLock);
++    std::optional<WebCore::Color> m_extendedBackgroundColor WTF_GUARDED_BY_LOCK(m_backgroundColorLock);
++    bool m_extendedBackgroundColorChanged WTF_GUARDED_BY_LOCK(m_backgroundColorLock) { false };
+     SwapChain m_swapChain;
+     RenderTarget* m_target { nullptr };
+     Vector<std::pair<RenderTarget*, Vector<WebCore::IntRect, 1>>, 1> m_pendingFrameNotifyTargets;
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/LayerTreeHost.cpp
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/LayerTreeHost.cpp
+@@ -342,7 +342,10 @@
+ 
+ void LayerTreeHost::backgroundColorDidChange()
+ {
+-    m_compositor->backgroundColorDidChange();
++    if (m_layerTreeStateIsFrozen)
++        m_compositionRequired = true;
++
++    m_compositor->backgroundColorDidChange(m_layerTreeStateIsFrozen);
+ }
+ 
+ void LayerTreeHost::attachLayer(CoordinatedPlatformLayer& layer)
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/ThreadedCompositor.cpp
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/ThreadedCompositor.cpp
+@@ -253,10 +253,26 @@
+     return m_state.state != State::Idle && m_state.state != State::Invalidated;
+ }
+ 
+-void ThreadedCompositor::backgroundColorDidChange()
++void ThreadedCompositor::backgroundColorDidChange(bool layerTreeStateIsFrozen)
+ {
+     ASSERT(RunLoop::isMain());
+     m_surface->backgroundColorDidChange();
++
++    // A frozen page can't send frames: while its process replaces another one the UI process doesn't know its
++    // surface yet, so the frame would be lost and the compositor would wait forever for it to be done. The first
++    // frame after that will have the new color.
++    if (layerTreeStateIsFrozen || !m_surface->hasExtendedBackgroundColorChange())
++        return;
++
++    // Without a size yet there's nothing to compose, and the first frame will have the new color.
++    {
++        Locker locker { m_attributes.lock };
++        if (m_attributes.viewportSize.isEmpty())
++            return;
++    }
++
++    // Nothing else may change in the page.
++    requestComposition(CompositionReason::Animation);
+ }
+ 
+ #if PLATFORM(WPE) && ENABLE(WPE_PLATFORM) && (USE(GBM) || OS(ANDROID))
+@@ -471,6 +487,10 @@
+     if (frameDamage && m_fpsCounter.drawsFPS)
+         frameDamage->add(takeFPSCounterDamage());
+ 
++    // Nor does any for what the page doesn't cover.
++    if (m_surface->takeExtendedBackgroundColorChange() && frameDamage)
++        frameDamage->add(IntRect({ }, size));
++
+     // Read the target's record before this frame is recorded into it.
+     if (damageUsedForCompositing() && !drawsOverlay())
+         priorTargetDamage = m_surface->renderTargetDamage();
+--- a/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/ThreadedCompositor.h
++++ b/Source/WebKit/WebProcess/WebPage/CoordinatedGraphics/ThreadedCompositor.h
+@@ -80,7 +80,7 @@
+     uint64_t surfaceID() const;
+     int maxTextureSize() const { return m_maxTextureSize; }
+ 
+-    void backgroundColorDidChange();
++    void backgroundColorDidChange(bool layerTreeStateIsFrozen);
+ #if PLATFORM(WPE) && ENABLE(WPE_PLATFORM) && (USE(GBM) || OS(ANDROID))
+     void preferredBufferFormatsDidChange();
+ #endif
+--- a/Source/WebKit/WebProcess/WebPage/WebPage.cpp
++++ b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
+@@ -4563,6 +4563,11 @@
+ 
+     page->setObscuredContentInsets(obscuredContentInsets);
+ 
++#if USE(COORDINATED_GRAPHICS)
++    if (RefPtr drawingArea = m_drawingArea)
++        drawingArea->backgroundColorDidChange();
++#endif
++
+ #if ENABLE(PDF_PLUGIN)
+     for (Ref pluginView : m_pluginViews)
+         pluginView->obscuredContentInsetsDidChange();

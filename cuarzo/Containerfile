@@ -1,0 +1,9 @@
+FROM registry.fedoraproject.org/fedora:42
+RUN dnf -y install --skip-unavailable --setopt=install_weak_deps=False clang lld cmake ninja-build ccache python3 ruby rubygems rubygem-json perl perl-FindBin perl-English perl-File-Copy perl-JSON-PP gperf unifdef git-core pkgconf-pkg-config gettext \
+ glib2-devel gobject-introspection-devel harfbuzz-devel libicu-devel libjpeg-turbo-devel libepoxy-devel libgcrypt-devel libsoup3-devel libtasn1-devel libtasn1-tools libxkbcommon-devel libxml2-devel libxslt-devel libpng-devel sqlite-devel libwebp-devel zlib-devel freetype-devel fontconfig-devel woff2-devel libavif-devel lcms2-devel enchant2-devel libdrm-devel mesa-libgbm-devel mesa-libEGL-devel libinput-devel systemd-devel wayland-devel wayland-protocols-devel libseccomp-devel bubblewrap xdg-dbus-proxy hyphen-devel expat-devel openssl-devel at-spi2-core-devel atk-devel at-spi2-atk-devel libjxl-devel libmanette-devel sysprof-devel libatomic \
+ gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-bad-free-devel && dnf clean all
+# librice, for video calls: with it the connections are made by the network process, as pages' processes have no network in the sandbox
+RUN dnf -y install --setopt=install_weak_deps=False cargo cargo-c openssl-devel && \
+ git clone -q https://github.com/ystreet/librice.git /tmp/librice && cd /tmp/librice && git checkout -q afd70fdd7ca96a39824c55e6b373bac97311f2ba && \
+ for c in rice-proto rice-io; do cargo cinstall --locked --release --prefix=/usr --libdir=/usr/lib64 --library-type=cdylib -p $c || exit 1; done && \
+ cd / && rm -rf /tmp/librice /root/.cargo && dnf clean all

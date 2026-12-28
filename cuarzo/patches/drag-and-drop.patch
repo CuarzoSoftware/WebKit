@@ -1,0 +1,754 @@
+diff -ruN a/Source/WebCore/page/glib/DragControllerGLib.cpp b/Source/WebCore/page/glib/DragControllerGLib.cpp
+--- a/Source/WebCore/page/glib/DragControllerGLib.cpp	2026-12-27 21:57:12.651962225 -0300
++++ b/Source/WebCore/page/glib/DragControllerGLib.cpp	2026-12-27 21:57:12.658793877 -0300
+@@ -41,7 +41,12 @@
+ 
+ // FIXME: These values are straight out of DragControllerMac, so probably have
+ // little correlation with Gdk standards...
++#if PLATFORM(WPE)
++// There's no icon to show instead of larger images: they couldn't be dragged.
++const int DragController::MaxOriginalImageArea = 16384 * 16384;
++#else
+ const int DragController::MaxOriginalImageArea = 1500 * 1500;
++#endif
+ const int DragController::DragIconRightInset = 7;
+ const int DragController::DragIconBottomInset = 3;
+ 
+diff -ruN a/Source/WebKit/UIProcess/API/glib/WebKitWebView.cpp b/Source/WebKit/UIProcess/API/glib/WebKitWebView.cpp
+--- a/Source/WebKit/UIProcess/API/glib/WebKitWebView.cpp	2026-12-27 21:57:12.651759859 -0300
++++ b/Source/WebKit/UIProcess/API/glib/WebKitWebView.cpp	2026-12-27 21:57:12.676451002 -0300
+@@ -601,6 +601,18 @@
+     webkitWebViewDidChangePageScale(m_webView);
+ }
+ 
++#if ENABLE(DRAG_SUPPORT) && ENABLE(WPE_PLATFORM)
++bool WebKitWebViewClient::startDrag(WKWPE::View&, const WebCore::SelectionData& selectionData, OptionSet<WebCore::DragOperation> operations, RefPtr<WebCore::ShareableBitmap>&& image, const WebCore::IntPoint& hotspot)
++{
++    return webkitWebViewStartDrag(m_webView, selectionData, operations, WTF::move(image), hotspot);
++}
++
++void WebKitWebViewClient::dragOperationDidChange(WKWPE::View&)
++{
++    webkitWebViewDragOperationDidChange(m_webView);
++}
++#endif
++
+ #if ENABLE(FULLSCREEN_API)
+ bool WebKitWebViewClient::enterFullScreen(WKWPE::View&)
+ {
+@@ -2628,6 +2640,10 @@
+     // WebKitWebView[Gtk,WPE].cpp to ensure we don't break the introspection.
+     signals[SHOW_OPTION_MENU] = createShowOptionMenuSignal(webViewClass);
+ 
++#if PLATFORM(WPE) && ENABLE(DRAG_SUPPORT) && ENABLE(WPE_PLATFORM)
++    createDragSignals(webViewClass);
++#endif
++
+     /**
+      * WebKitWebView::user-message-received:
+      * @web_view: the #WebKitWebView on which the signal is emitted
+@@ -3338,6 +3354,11 @@
+ }
+ 
+ #if PLATFORM(WPE)
++WKWPE::View& webkitWebViewGetView(WebKitWebView* webView)
++{
++    return *webView->priv->view;
++}
++
+ bool webkitWebViewShowOptionMenu(WebKitWebView* webView, const IntRect& rect, WebKitOptionMenu* menu)
+ {
+     WebKitRectangle rectangle { rect.x(), rect.y(), rect.width(), rect.height() };
+diff -ruN a/Source/WebKit/UIProcess/API/glib/WebKitWebView.h.in b/Source/WebKit/UIProcess/API/glib/WebKitWebView.h.in
+--- a/Source/WebKit/UIProcess/API/glib/WebKitWebView.h.in	2026-12-27 21:57:12.651901826 -0300
++++ b/Source/WebKit/UIProcess/API/glib/WebKitWebView.h.in	2026-12-27 21:57:12.672930149 -0300
+@@ -101,6 +101,26 @@
+ 
+ typedef struct _WebKitPrintOperation WebKitPrintOperation;
+ 
++#if PLATFORM(WPE) && ENABLE(WPE_PLATFORM)
++/**
++ * WebKitDragOperation:
++ * @WEBKIT_DRAG_OPERATION_NONE: Nothing: the data isn't taken.
++ * @WEBKIT_DRAG_OPERATION_COPY: The data is copied.
++ * @WEBKIT_DRAG_OPERATION_MOVE: The data is moved: the source removes it.
++ * @WEBKIT_DRAG_OPERATION_LINK: A link to the data is made.
++ *
++ * Flags with what can be done with the data of a drag and drop.
++ *
++ * Since: 2.54
++ */
++typedef enum {
++    WEBKIT_DRAG_OPERATION_NONE = 0,
++    WEBKIT_DRAG_OPERATION_COPY = 1 << 0,
++    WEBKIT_DRAG_OPERATION_MOVE = 1 << 1,
++    WEBKIT_DRAG_OPERATION_LINK = 1 << 2
++} WebKitDragOperation;
++#endif
++
+ /**
+  * WebKitPolicyDecisionType:
+  * @WEBKIT_POLICY_DECISION_TYPE_NAVIGATION_ACTION: This type of policy decision
+@@ -489,6 +509,32 @@
+ 
+ WEBKIT_API void
+ webkit_web_view_toggle_inspector                     (WebKitWebView             *web_view);
++
++WEBKIT_API void
++webkit_web_view_drag_update                          (WebKitWebView             *web_view,
++                                                      WPEClipboardContent       *content,
++                                                      gint                       x,
++                                                      gint                       y,
++                                                      WebKitDragOperation        operations);
++
++WEBKIT_API void
++webkit_web_view_drag_leave                           (WebKitWebView             *web_view);
++
++WEBKIT_API void
++webkit_web_view_drag_drop                            (WebKitWebView             *web_view,
++                                                      WPEClipboardContent       *content,
++                                                      gint                       x,
++                                                      gint                       y,
++                                                      WebKitDragOperation        operations);
++
++WEBKIT_API void
++webkit_web_view_drag_end                             (WebKitWebView             *web_view,
++                                                      gint                       x,
++                                                      gint                       y,
++                                                      WebKitDragOperation        operation);
++
++WEBKIT_API WebKitDragOperation
++webkit_web_view_get_drag_operation                   (WebKitWebView             *web_view);
+ #endif
+ #endif
+ 
+diff -ruN a/Source/WebKit/UIProcess/API/glib/WebKitWebViewPrivate.h b/Source/WebKit/UIProcess/API/glib/WebKitWebViewPrivate.h
+--- a/Source/WebKit/UIProcess/API/glib/WebKitWebViewPrivate.h	2026-12-27 21:57:12.651884092 -0300
++++ b/Source/WebKit/UIProcess/API/glib/WebKitWebViewPrivate.h	2026-12-27 21:57:12.674347010 -0300
+@@ -49,6 +49,16 @@
+ class WebKitWebResourceLoadManager;
+ }
+ 
++#if PLATFORM(WPE)
++#include <WebCore/DragActions.h>
++#include <WebCore/SelectionData.h>
++#include <WebCore/ShareableBitmap.h>
++
++namespace WKWPE {
++class View;
++}
++#endif
++
+ WebKit::WebPageProxy& webkitWebViewGetPage(WebKitWebView*);
+ void webkitWebViewWillStartLoad(WebKitWebView*);
+ void webkitWebViewLoadChanged(WebKitWebView*, WebKitLoadEvent, API::Navigation* = nullptr);
+@@ -133,6 +143,15 @@
+ guint createShowOptionMenuSignal(WebKitWebViewClass*);
+ guint createContextMenuSignal(WebKitWebViewClass*);
+ 
++#if PLATFORM(WPE)
++WKWPE::View& webkitWebViewGetView(WebKitWebView*);
++#if ENABLE(DRAG_SUPPORT) && ENABLE(WPE_PLATFORM)
++void createDragSignals(WebKitWebViewClass*);
++bool webkitWebViewStartDrag(WebKitWebView*, const WebCore::SelectionData&, OptionSet<WebCore::DragOperation>, RefPtr<WebCore::ShareableBitmap>&&, const WebCore::IntPoint& hotspot);
++void webkitWebViewDragOperationDidChange(WebKitWebView*);
++#endif
++#endif
++
+ #if PLATFORM(GTK) || (PLATFORM(WPE) && ENABLE(WPE_PLATFORM))
+ WebKit::RendererBufferDescription webkitWebViewGetRendererBufferDescription(WebKitWebView*);
+ #endif
+diff -ruN a/Source/WebKit/UIProcess/API/wpe/APIViewClient.h b/Source/WebKit/UIProcess/API/wpe/APIViewClient.h
+--- a/Source/WebKit/UIProcess/API/wpe/APIViewClient.h	2026-12-27 21:57:12.651640429 -0300
++++ b/Source/WebKit/UIProcess/API/wpe/APIViewClient.h	2026-12-27 21:57:12.686754233 -0300
+@@ -26,7 +26,12 @@
+ #pragma once
+ 
+ #include "UserMessage.h"
++#include <WebCore/DragActions.h>
++#include <WebCore/IntPoint.h>
++#include <WebCore/SelectionData.h>
++#include <WebCore/ShareableBitmap.h>
+ #include <wtf/CompletionHandler.h>
++#include <wtf/OptionSet.h>
+ #include <wtf/TZoneMallocInlines.h>
+ 
+ typedef struct OpaqueJSContext* JSGlobalContextRef;
+@@ -57,6 +62,12 @@
+     virtual void themeColorDidChange() { }
+     virtual void pageScaleFactorDidChange(WKWPE::View&) { }
+ 
++#if ENABLE(DRAG_SUPPORT)
++    // Returns whether the client carries out the drag. Otherwise it only happens inside the view.
++    virtual bool startDrag(WKWPE::View&, const WebCore::SelectionData&, OptionSet<WebCore::DragOperation>, RefPtr<WebCore::ShareableBitmap>&&, const WebCore::IntPoint&) { return false; }
++    virtual void dragOperationDidChange(WKWPE::View&) { }
++#endif
++
+ #if ENABLE(FULLSCREEN_API)
+     virtual bool enterFullScreen(WKWPE::View&) { return false; };
+     virtual bool exitFullScreen(WKWPE::View&) { return false; };
+diff -ruN a/Source/WebKit/UIProcess/API/wpe/PageClientImpl.cpp b/Source/WebKit/UIProcess/API/wpe/PageClientImpl.cpp
+--- a/Source/WebKit/UIProcess/API/wpe/PageClientImpl.cpp	2026-12-27 21:57:12.651682399 -0300
++++ b/Source/WebKit/UIProcess/API/wpe/PageClientImpl.cpp	2026-12-27 21:57:12.682804622 -0300
+@@ -74,9 +74,14 @@
+ PageClientImpl::~PageClientImpl() = default;
+ 
+ #if ENABLE(DRAG_SUPPORT)
+-void PageClientImpl::startDrag(WebCore::SelectionData&& selection, OptionSet<WebCore::DragOperation> dragOperationMask, RefPtr<WebCore::ShareableBitmap>&&, WebCore::IntPoint&&)
++void PageClientImpl::startDrag(WebCore::SelectionData&& selection, OptionSet<WebCore::DragOperation> dragOperationMask, RefPtr<WebCore::ShareableBitmap>&& dragImage, WebCore::IntPoint&& dragImageHotspot)
+ {
+-    m_view.setDragData(WTF::move(selection), dragOperationMask);
++    m_view.startDrag(WTF::move(selection), dragOperationMask, WTF::move(dragImage), dragImageHotspot);
++}
++
++void PageClientImpl::didPerformDragControllerAction()
++{
++    m_view.didPerformDragControllerAction();
+ }
+ #endif
+ 
+diff -ruN a/Source/WebKit/UIProcess/API/wpe/PageClientImpl.h b/Source/WebKit/UIProcess/API/wpe/PageClientImpl.h
+--- a/Source/WebKit/UIProcess/API/wpe/PageClientImpl.h	2026-12-27 21:57:12.651665225 -0300
++++ b/Source/WebKit/UIProcess/API/wpe/PageClientImpl.h	2026-12-27 21:57:12.684106779 -0300
+@@ -74,6 +74,7 @@
+ #endif
+ #if ENABLE(DRAG_SUPPORT)
+     void startDrag(WebCore::SelectionData&&, OptionSet<WebCore::DragOperation>, RefPtr<WebCore::ShareableBitmap>&& dragImage, WebCore::IntPoint&& dragImageHotspot) override;
++    void didPerformDragControllerAction() override;
+ #endif
+ 
+ #if USE(ATK)
+diff -ruN a/Source/WebKit/UIProcess/API/wpe/WebKitWebViewClient.h b/Source/WebKit/UIProcess/API/wpe/WebKitWebViewClient.h
+--- a/Source/WebKit/UIProcess/API/wpe/WebKitWebViewClient.h	2026-12-27 21:57:12.651653049 -0300
++++ b/Source/WebKit/UIProcess/API/wpe/WebKitWebViewClient.h	2026-12-27 21:57:12.685608164 -0300
+@@ -58,6 +58,11 @@
+     void themeColorDidChange() override;
+     void pageScaleFactorDidChange(WKWPE::View&) override;
+ 
++#if ENABLE(DRAG_SUPPORT) && ENABLE(WPE_PLATFORM)
++    bool startDrag(WKWPE::View&, const WebCore::SelectionData&, OptionSet<WebCore::DragOperation>, RefPtr<WebCore::ShareableBitmap>&&, const WebCore::IntPoint&) override;
++    void dragOperationDidChange(WKWPE::View&) override;
++#endif
++
+ #if ENABLE(FULLSCREEN_API)
+     bool enterFullScreen(WKWPE::View&) override;
+     bool exitFullScreen(WKWPE::View&) override;
+diff -ruN a/Source/WebKit/UIProcess/API/wpe/WebKitWebViewWPE.cpp b/Source/WebKit/UIProcess/API/wpe/WebKitWebViewWPE.cpp
+--- a/Source/WebKit/UIProcess/API/wpe/WebKitWebViewWPE.cpp	2026-12-27 21:57:12.651733933 -0300
++++ b/Source/WebKit/UIProcess/API/wpe/WebKitWebViewWPE.cpp	2026-12-27 21:57:12.679019181 -0300
+@@ -21,13 +21,22 @@
+ #include "WebKitWebView.h"
+ 
+ #include "PageClientImpl.h"
++#include "WPEWebView.h"
+ #include "WPEUtilities.h"
+ #include "WebInspectorUIProxy.h"
+ #include "WebKitColorPrivate.h"
++#include "WebKitEnumTypes.h"
++#include "WebKitImagePrivate.h"
+ #include "WebKitScriptDialogPrivate.h"
+ #include "WebKitWebViewPrivate.h"
+ 
++#include <WebCore/DragActions.h>
++#include <WebCore/SelectionData.h>
++#include <WebCore/ShareableBitmap.h>
++#include <wtf/glib/GRefPtr.h>
++
+ #if ENABLE(WPE_PLATFORM)
++#include <wpe/GRefPtrWPE.h>
+ #include <wpe/wpe-platform.h>
+ #endif
+ 
+@@ -328,6 +337,222 @@
+     else
+         inspector->show();
+ }
++
++#if ENABLE(DRAG_SUPPORT)
++enum {
++    START_DRAG,
++    DRAG_OPERATION_CHANGED,
++
++    LAST_DRAG_SIGNAL
++};
++
++static std::array<unsigned, LAST_DRAG_SIGNAL> dragSignals;
++
++static WebKitDragOperation toWebKitDragOperation(OptionSet<WebCore::DragOperation> operations)
++{
++    unsigned result = WEBKIT_DRAG_OPERATION_NONE;
++    if (operations.contains(WebCore::DragOperation::Copy))
++        result |= WEBKIT_DRAG_OPERATION_COPY;
++    if (operations.containsAny({ WebCore::DragOperation::Move, WebCore::DragOperation::Generic }))
++        result |= WEBKIT_DRAG_OPERATION_MOVE;
++    if (operations.contains(WebCore::DragOperation::Link))
++        result |= WEBKIT_DRAG_OPERATION_LINK;
++    return static_cast<WebKitDragOperation>(result);
++}
++
++static OptionSet<WebCore::DragOperation> toWebCoreDragOperations(WebKitDragOperation operations)
++{
++    OptionSet<WebCore::DragOperation> result;
++    if (operations & WEBKIT_DRAG_OPERATION_COPY)
++        result.add(WebCore::DragOperation::Copy);
++    if (operations & WEBKIT_DRAG_OPERATION_MOVE)
++        result.add({ WebCore::DragOperation::Move, WebCore::DragOperation::Generic });
++    if (operations & WEBKIT_DRAG_OPERATION_LINK)
++        result.add(WebCore::DragOperation::Link);
++    return result;
++}
++
++static std::optional<WebCore::SelectionData> toSelectionData(WPEClipboardContent* content)
++{
++    if (!content)
++        return std::nullopt;
++    return WKWPE::selectionDataFromClipboardContent(content);
++}
++
++void createDragSignals(WebKitWebViewClass* webViewClass)
++{
++    /**
++     * WebKitWebView::start-drag:
++     * @web_view: the #WebKitWebView on which the signal is emitted
++     * @content: the data dragged, as a #WPEClipboardContent
++     * @image: (nullable): a #WebKitImage to show under the pointer, in device pixels
++     * @hotspot_x: the horizontal position of the pointer in @image, in logical pixels
++     * @hotspot_y: the vertical position of the pointer in @image, in logical pixels
++     * @operations: the #WebKitDragOperation flags allowed by the page
++     *
++     * This signal is emitted when the user starts dragging something of the page, such as an
++     * image, a link or the selection. Handle it to carry out the drag with the windowing
++     * system, so the data can be dropped on other applications.
++     *
++     * If it's handled, @web_view doesn't follow the pointer until webkit_web_view_drag_end()
++     * is called. Use webkit_web_view_drag_update(), webkit_web_view_drag_leave() and
++     * webkit_web_view_drag_drop() while the drag is over the view. Otherwise the drag only
++     * happens inside @web_view, without an image.
++     *
++     * Returns: %TRUE if the drag is carried out by the application.
++     *
++     * Since: 2.54
++     */
++    dragSignals[START_DRAG] = g_signal_new(
++        "start-drag",
++        G_TYPE_FROM_CLASS(webViewClass),
++        G_SIGNAL_RUN_LAST,
++        0,
++        g_signal_accumulator_true_handled, nullptr,
++        g_cclosure_marshal_generic,
++        G_TYPE_BOOLEAN, 5,
++        WPE_TYPE_CLIPBOARD_CONTENT,
++        WEBKIT_TYPE_IMAGE,
++        G_TYPE_INT,
++        G_TYPE_INT,
++        WEBKIT_TYPE_DRAG_OPERATION);
++
++    /**
++     * WebKitWebView::drag-operation-changed:
++     * @web_view: the #WebKitWebView on which the signal is emitted
++     *
++     * This signal is emitted when what the page would do with the data dragged over it changes.
++     * See webkit_web_view_get_drag_operation().
++     *
++     * Since: 2.54
++     */
++    dragSignals[DRAG_OPERATION_CHANGED] = g_signal_new(
++        "drag-operation-changed",
++        G_TYPE_FROM_CLASS(webViewClass),
++        G_SIGNAL_RUN_LAST,
++        0,
++        nullptr, nullptr,
++        g_cclosure_marshal_VOID__VOID,
++        G_TYPE_NONE, 0);
++}
++
++bool webkitWebViewStartDrag(WebKitWebView* webView, const WebCore::SelectionData& selectionData, OptionSet<WebCore::DragOperation> operations, RefPtr<WebCore::ShareableBitmap>&& bitmap, const WebCore::IntPoint& hotspot)
++{
++    if (!webkit_web_view_get_wpe_view(webView))
++        return false;
++
++    GRefPtr<WebKitImage> image;
++    if (bitmap) {
++        RELEASE_ASSERT(bitmap->bytesPerRow() <= std::numeric_limits<guint>::max());
++        // Copied: the page could still write in the shared memory.
++        GRefPtr<GBytes> bytes = adoptGRef(g_bytes_new(bitmap->span().data(), bitmap->span().size()));
++        image = adoptGRef(webkitImageNew(bitmap->size().width(), bitmap->size().height(), bitmap->bytesPerRow(), WTF::move(bytes)));
++    }
++
++    auto content = WKWPE::clipboardContentFromSelectionData(selectionData);
++    gboolean handled = FALSE;
++    g_signal_emit(webView, dragSignals[START_DRAG], 0, content.get(), image.get(), hotspot.x(), hotspot.y(), toWebKitDragOperation(operations), &handled);
++    return handled;
++}
++
++void webkitWebViewDragOperationDidChange(WebKitWebView* webView)
++{
++    g_signal_emit(webView, dragSignals[DRAG_OPERATION_CHANGED], 0);
++}
++
++/**
++ * webkit_web_view_drag_update:
++ * @web_view: a #WebKitWebView
++ * @content: (nullable): the data dragged, or %NULL for the drag started by @web_view
++ * @x: the horizontal position of the pointer in @web_view
++ * @y: the vertical position of the pointer in @web_view
++ * @operations: the #WebKitDragOperation flags allowed by the source
++ *
++ * Tell @web_view that a drag entered it, or moved over it.
++ *
++ * Only pass the data of other applications in @content: the page can read the files listed
++ * in its `text/uri-list` once they're dropped.
++ *
++ * Since: 2.54
++ */
++void webkit_web_view_drag_update(WebKitWebView* webView, WPEClipboardContent* content, gint x, gint y, WebKitDragOperation operations)
++{
++    g_return_if_fail(WEBKIT_IS_WEB_VIEW(webView));
++
++    webkitWebViewGetView(webView).dragUpdated(toSelectionData(content), { x, y }, toWebCoreDragOperations(operations));
++}
++
++/**
++ * webkit_web_view_drag_leave:
++ * @web_view: a #WebKitWebView
++ *
++ * Tell @web_view that a drag left it without being dropped.
++ *
++ * Since: 2.54
++ */
++void webkit_web_view_drag_leave(WebKitWebView* webView)
++{
++    g_return_if_fail(WEBKIT_IS_WEB_VIEW(webView));
++
++    webkitWebViewGetView(webView).dragExited();
++}
++
++/**
++ * webkit_web_view_drag_drop:
++ * @web_view: a #WebKitWebView
++ * @content: (nullable): the data dragged, or %NULL for the drag started by @web_view
++ * @x: the horizontal position of the pointer in @web_view
++ * @y: the vertical position of the pointer in @web_view
++ * @operations: the #WebKitDragOperation flags allowed by the source
++ *
++ * Drop the data on the page, see webkit_web_view_drag_update(). If the drag was started by
++ * @web_view, webkit_web_view_drag_end() must also be called afterwards.
++ *
++ * Since: 2.54
++ */
++void webkit_web_view_drag_drop(WebKitWebView* webView, WPEClipboardContent* content, gint x, gint y, WebKitDragOperation operations)
++{
++    g_return_if_fail(WEBKIT_IS_WEB_VIEW(webView));
++
++    webkitWebViewGetView(webView).dragDropped(toSelectionData(content), { x, y }, toWebCoreDragOperations(operations));
++}
++
++/**
++ * webkit_web_view_drag_end:
++ * @web_view: a #WebKitWebView
++ * @x: the horizontal position of the pointer in @web_view
++ * @y: the vertical position of the pointer in @web_view
++ * @operation: what was done with the data, or %WEBKIT_DRAG_OPERATION_NONE if it was cancelled
++ *
++ * End the drag started by @web_view, see #WebKitWebView::start-drag.
++ *
++ * Since: 2.54
++ */
++void webkit_web_view_drag_end(WebKitWebView* webView, gint x, gint y, WebKitDragOperation operation)
++{
++    g_return_if_fail(WEBKIT_IS_WEB_VIEW(webView));
++
++    webkitWebViewGetView(webView).dragEnded({ x, y }, toWebCoreDragOperations(operation));
++}
++
++/**
++ * webkit_web_view_get_drag_operation:
++ * @web_view: a #WebKitWebView
++ *
++ * Get what the page would do with the data dragged over it if it was dropped now.
++ *
++ * Returns: a #WebKitDragOperation, %WEBKIT_DRAG_OPERATION_NONE if the page doesn't take it.
++ *
++ * Since: 2.54
++ */
++WebKitDragOperation webkit_web_view_get_drag_operation(WebKitWebView* webView)
++{
++    g_return_val_if_fail(WEBKIT_IS_WEB_VIEW(webView), WEBKIT_DRAG_OPERATION_NONE);
++
++    auto operation = webkitWebViewGetView(webView).dragOperation();
++    return operation ? toWebKitDragOperation(*operation) : WEBKIT_DRAG_OPERATION_NONE;
++}
++#endif // ENABLE(DRAG_SUPPORT)
+ #endif
+ 
+ /**
+diff -ruN a/Source/WebKit/UIProcess/API/wpe/WPEWebView.cpp b/Source/WebKit/UIProcess/API/wpe/WPEWebView.cpp
+--- a/Source/WebKit/UIProcess/API/wpe/WPEWebView.cpp	2026-12-27 21:57:12.651718536 -0300
++++ b/Source/WebKit/UIProcess/API/wpe/WPEWebView.cpp	2026-12-27 21:57:12.680467808 -0300
+@@ -82,6 +82,7 @@
+ {
+ #if ENABLE(DRAG_SUPPORT)
+     m_dragData = std::nullopt;
++    m_clientDrags = false;
+ #endif
+     m_client->willStartLoad(*this);
+ }
+@@ -171,12 +172,16 @@
+ #endif // ENABLE(FULLSCREEN_API)
+ 
+ #if ENABLE(DRAG_SUPPORT)
+-void View::setDragData(WebCore::SelectionData&& selectionData, OptionSet<WebCore::DragOperation> dragOperationMask)
++void View::startDrag(WebCore::SelectionData&& selectionData, OptionSet<WebCore::DragOperation> dragOperationMask, RefPtr<WebCore::ShareableBitmap>&& image, const WebCore::IntPoint& hotspot)
+ {
+     selectionData.clearFilenames();
+ 
+     m_dragData = WTF::move(selectionData);
+     m_dragMask = dragOperationMask;
++    // The client may end it at once.
++    m_clientDrags = true;
++    if (!m_client->startDrag(*this, *m_dragData, dragOperationMask, WTF::move(image), hotspot))
++        m_clientDrags = false;
+ }
+ 
+ bool View::updateDrag(const WebKit::NativeWebMouseEvent& event)
+@@ -184,6 +189,9 @@
+     if (!m_dragData || (event.type() != WebKit::WebEventType::MouseMove && event.type() != WebKit::WebEventType::MouseUp))
+         return false;
+ 
++    if (m_clientDrags)
++        return true;
++
+     auto clientPosition = WebCore::roundedIntPoint(event.position());
+     auto globalPosition = WebCore::roundedIntPoint(event.globalPosition());
+     WebCore::DragData dragData(&m_dragData.value(), clientPosition, globalPosition, m_dragMask);
+@@ -196,6 +204,59 @@
+     }
+     return true;
+ }
++
++void View::setDragOperation(std::optional<WebCore::DragOperation> operation)
++{
++    if (m_dragOperation == operation)
++        return;
++
++    m_dragOperation = operation;
++    m_client->dragOperationDidChange(*this);
++}
++
++void View::didPerformDragControllerAction()
++{
++    setDragOperation(page().currentDragOperation());
++}
++
++void View::dragUpdated(std::optional<WebCore::SelectionData>&& selectionData, const WebCore::IntPoint& position, OptionSet<WebCore::DragOperation> operations)
++{
++    m_dragOverData = selectionData ? WTF::move(selectionData) : m_dragData;
++    if (!m_dragOverData)
++        return;
++
++    WebCore::DragData dragData(&m_dragOverData.value(), position, position, operations);
++    page().dragUpdated(dragData);
++}
++
++void View::dragExited()
++{
++    if (!m_dragOverData)
++        return;
++
++    WebCore::DragData dragData(&m_dragOverData.value(), { }, { }, { });
++    page().dragExited(dragData);
++    m_dragOverData = std::nullopt;
++    setDragOperation(std::nullopt);
++}
++
++void View::dragDropped(std::optional<WebCore::SelectionData>&& selectionData, const WebCore::IntPoint& position, OptionSet<WebCore::DragOperation> operations)
++{
++    dragUpdated(WTF::move(selectionData), position, operations);
++    if (!m_dragOverData)
++        return;
++
++    WebCore::DragData dragData(&m_dragOverData.value(), position, position, operations);
++    page().performDragOperation(dragData, { }, { }, { });
++    m_dragOverData = std::nullopt;
++}
++
++void View::dragEnded(const WebCore::IntPoint& position, OptionSet<WebCore::DragOperation> operations)
++{
++    m_dragData = std::nullopt;
++    m_clientDrags = false;
++    page().dragEnded(position, position, operations);
++}
+ #endif // ENABLE(DRAG_SUPPORT)
+ 
+ } // namespace WKWPE
+diff -ruN a/Source/WebKit/UIProcess/API/wpe/WPEWebView.h b/Source/WebKit/UIProcess/API/wpe/WPEWebView.h
+--- a/Source/WebKit/UIProcess/API/wpe/WPEWebView.h	2026-12-27 21:57:12.651704669 -0300
++++ b/Source/WebKit/UIProcess/API/wpe/WPEWebView.h	2026-12-27 21:57:12.681851009 -0300
+@@ -33,6 +33,7 @@
+ #include "WebPageProxy.h"
+ #include <WebCore/ActivityState.h>
+ #include <WebCore/SelectionData.h>
++#include <WebCore/ShareableBitmap.h>
+ #include <memory>
+ #include <optional>
+ #include <wtf/OptionSet.h>
+@@ -90,8 +91,16 @@
+     WebKit::WebPageProxy& page() { return *m_pageProxy; }
+ 
+ #if ENABLE(DRAG_SUPPORT)
+-    void setDragData(WebCore::SelectionData&&, OptionSet<WebCore::DragOperation>);
++    void startDrag(WebCore::SelectionData&&, OptionSet<WebCore::DragOperation>, RefPtr<WebCore::ShareableBitmap>&&, const WebCore::IntPoint& hotspot);
+     bool updateDrag(const WebKit::NativeWebMouseEvent&);
++    void didPerformDragControllerAction();
++
++    // For clients that carry out the drags. Without data, it's the one started by the view.
++    void dragUpdated(std::optional<WebCore::SelectionData>&&, const WebCore::IntPoint&, OptionSet<WebCore::DragOperation>);
++    void dragExited();
++    void dragDropped(std::optional<WebCore::SelectionData>&&, const WebCore::IntPoint&, OptionSet<WebCore::DragOperation>);
++    void dragEnded(const WebCore::IntPoint&, OptionSet<WebCore::DragOperation>);
++    std::optional<WebCore::DragOperation> dragOperation() const { return m_dragOperation; }
+ #endif
+     API::ViewClient& client() const { return *m_client; }
+     const WebCore::IntSize& size() const LIFETIME_BOUND { return m_size; }
+@@ -122,6 +131,10 @@
+ #if ENABLE(DRAG_SUPPORT)
+     std::optional<WebCore::SelectionData> m_dragData;
+     OptionSet<WebCore::DragOperation> m_dragMask;
++    bool m_clientDrags { false };
++    std::optional<WebCore::SelectionData> m_dragOverData;
++    std::optional<WebCore::DragOperation> m_dragOperation;
++    void setDragOperation(std::optional<WebCore::DragOperation>);
+ #endif
+     WebCore::IntSize m_size;
+     OptionSet<WebCore::ActivityState> m_viewStateFlags;
+diff -ruN a/Source/WebKit/UIProcess/wpe/WPEUtilities.cpp b/Source/WebKit/UIProcess/wpe/WPEUtilities.cpp
+--- a/Source/WebKit/UIProcess/wpe/WPEUtilities.cpp	2026-12-27 21:57:12.651604458 -0300
++++ b/Source/WebKit/UIProcess/wpe/WPEUtilities.cpp	2026-12-27 21:57:12.667450935 -0300
+@@ -27,7 +27,11 @@
+ #include "WPEUtilities.h"
+ 
+ #if ENABLE(WPE_PLATFORM)
++#include <WebCore/PasteboardCustomData.h>
++#include <WebCore/SharedBuffer.h>
+ #include <wpe/wpe-platform.h>
++#include <wtf/glib/GSpanExtras.h>
++#include <wtf/text/StringBuilder.h>
+ #endif
+ 
+ namespace WKWPE {
+@@ -41,4 +45,56 @@
+ #endif
+ }
+ 
++#if ENABLE(WPE_PLATFORM)
++static void setContentBytes(WPEClipboardContent* content, const char* format, std::span<const char> data)
++{
++    GRefPtr<GBytes> bytes = adoptGRef(g_bytes_new(data.data(), data.size()));
++    wpe_clipboard_content_set_bytes(content, format, bytes.get());
++}
++
++static String contentString(WPEClipboardContent* content, const char* format)
++{
++    auto* bytes = wpe_clipboard_content_get_bytes(content, format);
++    return bytes ? String::fromUTF8(span(bytes)) : String();
++}
++
++GRefPtr<WPEClipboardContent> clipboardContentFromSelectionData(const WebCore::SelectionData& selectionData)
++{
++    GRefPtr<WPEClipboardContent> content = adoptGRef(wpe_clipboard_content_new());
++    if (selectionData.hasText())
++        wpe_clipboard_content_set_text(content.get(), selectionData.text().utf8().data());
++    if (selectionData.hasMarkup())
++        setContentBytes(content.get(), "text/html", selectionData.markup().utf8().span());
++    if (selectionData.hasURIList()) {
++        StringBuilder uriList;
++        for (auto& line : selectionData.uriList().split('\n')) {
++            auto uri = line.trim(deprecatedIsSpaceOrNewline);
++            if (!uri.isEmpty() && !URL { uri }.protocolIsFile())
++                uriList.append(uri, "\r\n"_s);
++        }
++        if (!uriList.isEmpty())
++            setContentBytes(content.get(), "text/uri-list", uriList.toString().utf8().span());
++    }
++    if (auto& customData = selectionData.customData()) {
++        auto bytes = customData->createGBytes();
++        wpe_clipboard_content_set_bytes(content.get(), WebCore::PasteboardCustomData::wpeType().characters(), bytes.get());
++    }
++    return content;
++}
++
++WebCore::SelectionData selectionDataFromClipboardContent(WPEClipboardContent* content)
++{
++    WebCore::SelectionData selectionData;
++    if (const char* text = wpe_clipboard_content_get_text(content))
++        selectionData.setText(String::fromUTF8(text));
++    if (auto markup = contentString(content, "text/html"); !markup.isEmpty())
++        selectionData.setMarkup(markup);
++    if (auto uriList = contentString(content, "text/uri-list"); !uriList.isEmpty())
++        selectionData.setURIList(uriList);
++    if (auto* bytes = wpe_clipboard_content_get_bytes(content, WebCore::PasteboardCustomData::wpeType().characters()))
++        selectionData.setCustomData(WebCore::SharedBuffer::create(bytes));
++    return selectionData;
++}
++#endif
++
+ } // namespace WKWPE
+diff -ruN a/Source/WebKit/UIProcess/wpe/WPEUtilities.h b/Source/WebKit/UIProcess/wpe/WPEUtilities.h
+--- a/Source/WebKit/UIProcess/wpe/WPEUtilities.h	2026-12-27 21:57:12.651592228 -0300
++++ b/Source/WebKit/UIProcess/wpe/WPEUtilities.h	2026-12-27 21:57:12.670565928 -0300
+@@ -25,8 +25,20 @@
+ 
+ #pragma once
+ 
++#if ENABLE(WPE_PLATFORM)
++#include <WebCore/SelectionData.h>
++#include <wpe/GRefPtrWPE.h>
++#include <wpe/wpe-platform.h>
++#endif
++
+ namespace WKWPE {
+ 
+ bool isUsingWPEPlatformAPI();
+ 
++#if ENABLE(WPE_PLATFORM)
++// Without the URIs of files: a page can't offer them.
++GRefPtr<WPEClipboardContent> clipboardContentFromSelectionData(const WebCore::SelectionData&);
++WebCore::SelectionData selectionDataFromClipboardContent(WPEClipboardContent*);
++#endif
++
+ } // namespace WKWPE
+diff -ruN a/Source/WebKit/WebProcess/WebCoreSupport/wpe/WebDragClientWPE.cpp b/Source/WebKit/WebProcess/WebCoreSupport/wpe/WebDragClientWPE.cpp
+--- a/Source/WebKit/WebProcess/WebCoreSupport/wpe/WebDragClientWPE.cpp	2026-12-27 21:57:12.651518222 -0300
++++ b/Source/WebKit/WebProcess/WebCoreSupport/wpe/WebDragClientWPE.cpp	2026-12-27 21:57:12.688140740 -0300
+@@ -34,6 +34,8 @@
+ #include "WebPageProxyMessages.h"
+ #include <WebCore/DataTransfer.h>
+ #include <WebCore/DragData.h>
++#include <WebCore/DragItem.h>
++#include <WebCore/NativeImage.h>
+ #include <WebCore/Pasteboard.h>
+ #include <WebCore/SelectionData.h>
+ #include <WebCore/ShareableBitmap.h>
+@@ -47,12 +49,20 @@
+ {
+ }
+ 
+-void WebDragClient::startDrag(DragItem, DataTransfer& dataTransfer, Frame&, const std::optional<WebCore::NodeIdentifier>&)
++void WebDragClient::startDrag(DragItem item, DataTransfer& dataTransfer, Frame&, const std::optional<WebCore::NodeIdentifier>&)
+ {
+     m_page->willStartDrag();
+ 
++    // The image is in device pixels, and the hotspot (the position of the pointer in it) in CSS pixels.
+     std::optional<ShareableBitmap::Handle> handle;
+-    m_page->send(Messages::WebPageProxy::StartDrag(dataTransfer.pasteboard().selectionData(), dataTransfer.sourceOperationMask(), WTF::move(handle), dataTransfer.dragLocation()));
++    if (auto platformImage = item.image.get()) {
++        if (RefPtr nativeImage = NativeImage::create(WTF::move(platformImage))) {
++            if (RefPtr bitmap = ShareableBitmap::createFromImageDraw(*nativeImage, DestinationColorSpace::SRGB()))
++                handle = bitmap->createHandle();
++        }
++    }
++    IntPoint hotspot(item.eventPositionInContentCoordinates - item.dragLocationInContentCoordinates);
++    m_page->send(Messages::WebPageProxy::StartDrag(dataTransfer.pasteboard().selectionData(), dataTransfer.sourceOperationMask(), WTF::move(handle), WTF::move(hotspot)));
+ }
+ 
+ }; // namespace WebKit.

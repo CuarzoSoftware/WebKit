@@ -1,0 +1,192 @@
+--- a/Source/WebCore/platform/mediastream/gstreamer/DesktopPortal.cpp
++++ b/Source/WebCore/platform/mediastream/gstreamer/DesktopPortal.cpp
+@@ -39,7 +39,8 @@
+ 
+ namespace WebCore {
+ 
+-static const Seconds s_dbusCallTimeout = 10_ms;
++// The first call may have to start the portal, and its backend.
++static const Seconds s_dbusCallTimeout = 5_s;
+ 
+ static GRefPtr<GDBusProxy> createDBusProxy(ASCIILiteral interfaceName)
+ {
+@@ -303,6 +304,8 @@
+     auto drmFormat = GMallocString::unsafeAdoptFromUTF8(gst_video_dma_drm_fourcc_to_string(fourcc, 0));
+     gst_caps_set_simple(nodeData.caps.get(), "format", G_TYPE_STRING, "DMA_DRM", "drm-format", G_TYPE_STRING, drmFormat.utf8(), nullptr);
+ #endif
++    // The frame rate that the tracks of display capture sources declare.
++    gst_caps_set_simple(nodeData.caps.get(), "max-framerate", GST_TYPE_FRACTION, 30, 1, nullptr);
+     return nodeData;
+ }
+ 
+--- a/Source/WebCore/platform/mediastream/DisplayCaptureManager.h
++++ b/Source/WebCore/platform/mediastream/DisplayCaptureManager.h
+@@ -39,6 +39,9 @@
+     };
+ 
+     virtual bool requiresCaptureDevicesEnumeration() const { return false; }
++
++    // What was chosen for a request won't be used.
++    virtual void requestWasDenied() { }
+ };
+ 
+ } // namespace WebCore
+--- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerCaptureDeviceManager.h
++++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerCaptureDeviceManager.h
+@@ -141,6 +141,7 @@
+ 
+     // DisplayCaptureManager interface
+     bool requiresCaptureDevicesEnumeration() const final { return true; }
++    void requestWasDenied() final;
+ 
+ private:
+     GStreamerDisplayCaptureDeviceManager();
+@@ -149,6 +150,7 @@
+     Vector<CaptureDevice> m_devices;
+ 
+     HashMap<String, std::unique_ptr<PipeWireNodeData>> m_sessions;
++    HashSet<String> m_grantedSessions;
+     RefPtr<DesktopPortalScreenCast> m_portal;
+ };
+ 
+--- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerDisplayCaptureDeviceManager.cpp
++++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerDisplayCaptureDeviceManager.cpp
+@@ -43,7 +43,7 @@
+ 
+ GStreamerDisplayCaptureDeviceManager::~GStreamerDisplayCaptureDeviceManager()
+ {
+-    for (auto& sourceId : m_sessions.keys())
++    for (auto& sourceId : copyToVector(m_sessions.keys()))
+         stopSource(sourceId);
+ }
+ 
+@@ -61,6 +61,8 @@
+ {
+     const auto it = m_sessions.find(device.persistentId());
+     if (it != m_sessions.end()) {
++        // The first source is only to validate the request, before asking the user. This one is to capture.
++        m_grantedSessions.add(device.persistentId());
+         auto& node = it->value;
+         PipeWireCaptureDevice pipewireCaptureDevice { *node, device.persistentId(), device.type(), device.label(), device.groupId() };
+         return GStreamerVideoCaptureSource::createPipewireSource(WTF::move(pipewireCaptureDevice), WTF::move(hashSalts), constraints);
+@@ -152,8 +154,18 @@
+     if (!m_portal) [[unlikely]]
+         return;
+ 
+-    auto session = m_sessions.take(persistentID);
+-    m_portal->closeSession(session->path);
++    m_grantedSessions.remove(persistentID);
++
++    if (auto session = m_sessions.take(persistentID))
++        m_portal->closeSession(session->path);
++}
++
++void GStreamerDisplayCaptureDeviceManager::requestWasDenied()
++{
++    for (auto& sourceId : copyToVector(m_sessions.keys())) {
++        if (!m_grantedSessions.contains(sourceId))
++            stopSource(sourceId);
++    }
+ }
+ 
+ } // namespace WebCore
+--- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerVideoCaptureSource.h
++++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerVideoCaptureSource.h
+@@ -78,6 +78,7 @@
+ private:
+     bool isCaptureSource() const final { return true; }
+     void settingsDidChange(OptionSet<RealtimeMediaSourceSettings::Flag>) final;
++    void didEnd() final;
+ 
+     RefPtr<GStreamerVideoCapturer> m_capturer;
+     CaptureDevice::DeviceType m_deviceType;
+--- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerVideoCaptureSource.cpp
++++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerVideoCaptureSource.cpp
+@@ -153,6 +153,7 @@
+ GStreamerVideoCaptureSource::~GStreamerVideoCaptureSource()
+ {
+     m_capturer->removeObserver(*this);
++    GStreamerVideoCaptureDeviceManager::singleton().unregisterCapturer(*m_capturer);
+     if (!m_capturer->pipeline())
+         return;
+     m_capturer->stop();
+@@ -161,9 +162,6 @@
+         auto& manager = GStreamerDisplayCaptureDeviceManager::singleton();
+         manager.stopSource(persistentID());
+     }
+-
+-    auto& singleton = GStreamerVideoCaptureDeviceManager::singleton();
+-    singleton.unregisterCapturer(*m_capturer);
+ }
+ 
+ void GStreamerVideoCaptureSource::settingsDidChange(OptionSet<RealtimeMediaSourceSettings::Flag> settings)
+@@ -248,6 +246,15 @@
+     m_capturer->stop();
+ }
+ 
++void GStreamerVideoCaptureSource::didEnd()
++{
++    RealtimeVideoCaptureSource::didEnd();
++
++    // Otherwise the desktop would still consider the screen shared.
++    if (m_capturer->isCapturingDisplay())
++        GStreamerDisplayCaptureDeviceManager::singleton().stopSource(persistentID());
++}
++
+ const RealtimeMediaSourceCapabilities& GStreamerVideoCaptureSource::capabilities()
+ {
+     RealtimeMediaSourceCapabilities capabilities(settings().supportedConstraints());
+--- a/Source/WebKit/WebProcess/MediaStream/UserMediaPermissionRequestManager.cpp
++++ b/Source/WebKit/WebProcess/MediaStream/UserMediaPermissionRequestManager.cpp
+@@ -30,6 +30,7 @@
+ #include "WebPageProxyMessages.h"
+ #include <WebCore/CaptureDevice.h>
+ #include <WebCore/CaptureDeviceWithCapabilities.h>
++#include <WebCore/DisplayCaptureManager.h>
+ #include <WebCore/DocumentPage.h>
+ #include <WebCore/FrameDestructionObserverInlines.h>
+ #include <WebCore/FrameLoader.h>
+@@ -149,6 +150,11 @@
+     if (!request)
+         return;
+ 
++#if USE(GSTREAMER)
++    if (request->request().type != MediaStreamRequest::Type::UserMedia)
++        RealtimeMediaSourceCenter::singleton().displayCaptureFactory().displayCaptureDeviceManager().requestWasDenied();
++#endif
++
+     request->deny(reason, WTF::move(message),  invalidConstraint);
+ }
+ 
+--- a/Source/WebCore/platform/mediastream/RealtimeVideoCaptureSource.h
++++ b/Source/WebCore/platform/mediastream/RealtimeVideoCaptureSource.h
+@@ -82,6 +82,8 @@
+ 
+     bool canBePowerEfficient();
+ 
++    void didEnd() override;
++
+ private:
+     struct CaptureSizeFrameRateAndZoom {
+         std::optional<VideoPreset> encodingPreset;
+@@ -116,7 +118,6 @@
+ 
+     void dispatchNextOperation();
+     void applyConstraints(const MediaConstraints&, ApplyConstraintsHandler&&) override;
+-    void didEnd() override;
+ 
+ #if !RELEASE_LOG_DISABLED
+     ASCIILiteral logClassName() const override { return "RealtimeVideoCaptureSource"_s; }
+--- a/Source/WebCore/platform/mediastream/RealtimeMediaSourceCenter.cpp
++++ b/Source/WebCore/platform/mediastream/RealtimeMediaSourceCenter.cpp
+@@ -221,7 +221,9 @@
+     if (!request.videoConstraints.isValid)
+         return;
+ 
+-    for (auto& device : displayCaptureFactory().displayCaptureDeviceManager().captureDevices()) {
++    // A copy: some factories let the user choose here, and other requests can update the devices meanwhile.
++    auto devices = displayCaptureFactory().displayCaptureDeviceManager().captureDevices();
++    for (auto& device : devices) {
+         if (!device.enabled())
+             continue;
+ 

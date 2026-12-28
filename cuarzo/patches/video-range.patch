@@ -1,0 +1,23 @@
+--- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedPlatformLayerBufferYUV.cpp
++++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedPlatformLayerBufferYUV.cpp
+@@ -258,16 +258,17 @@
+     if (planeConfig == SkYUVAInfo::PlaneConfig::kUnknown)
+         return nullptr;
+ 
++    // Limited range: the only one of the colorimetries that YuvToRgbColorSpace is taken from.
+     SkYUVColorSpace yuvaColorSpace = [&] {
+         switch (m_yuvToRgbColorSpace) {
+         case YuvToRgbColorSpace::Bt601:
+             return kRec601_Limited_SkYUVColorSpace;
+         case YuvToRgbColorSpace::Bt709:
+-            return kRec709_Full_SkYUVColorSpace;
++            return kRec709_Limited_SkYUVColorSpace;
+         case YuvToRgbColorSpace::Bt2020:
+-            return kBT2020_8bit_Full_SkYUVColorSpace;
++            return kBT2020_8bit_Limited_SkYUVColorSpace;
+         case YuvToRgbColorSpace::Smpte240M:
+-            return kSMPTE240_Full_SkYUVColorSpace;
++            return kSMPTE240_Limited_SkYUVColorSpace;
+         }
+         RELEASE_ASSERT_NOT_REACHED();
+     }();

@@ -1,0 +1,4 @@
+/build/
+/install/
+/.ccache/
+__pycache__/

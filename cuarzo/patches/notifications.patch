@@ -1,0 +1,280 @@
+--- a/Source/WebKit/UIProcess/API/glib/WebKitNetworkSession.cpp
++++ b/Source/WebKit/UIProcess/API/glib/WebKitNetworkSession.cpp
+@@ -33,13 +33,17 @@
+ #include "WebKitMemoryPressureSettingsPrivate.h"
+ #include "WebKitNetworkProxySettingsPrivate.h"
+ #include "WebKitPrivate.h"
++#include "WebKitWebViewPrivate.h"
+ #include "WebKitWebsiteDataManagerPrivate.h"
++#include "WebPageProxy.h"
+ #include "WebProcessPool.h"
++#include "WebsiteDataStoreClient.h"
+ #include <glib/gi18n-lib.h>
+ #include <pal/HysteresisActivity.h>
+ #include <wtf/HashSet.h>
+ #include <wtf/glib/GRefPtr.h>
+ #include <wtf/glib/GUniquePtr.h>
++#include <wtf/glib/GWeakPtr.h>
+ #include <wtf/glib/WTFGType.h>
+ 
+ using namespace WebKit;
+@@ -70,6 +74,7 @@
+ 
+ enum {
+     DOWNLOAD_STARTED,
++    OPEN_WINDOW,
+ 
+     LAST_SIGNAL
+ };
+@@ -131,6 +136,25 @@
+     }
+ }
+ 
++class NetworkSessionDataStoreClient final : public WebsiteDataStoreClient {
++public:
++    explicit NetworkSessionDataStoreClient(WebKitNetworkSession* session)
++        : m_session(session)
++    {
++    }
++
++private:
++    void openWindowFromServiceWorker(const String& url, const WebCore::SecurityOriginData&, CompletionHandler<void(WebPageProxy*)>&& completionHandler) override
++    {
++        WebKitWebView* webView = nullptr;
++        if (m_session)
++            g_signal_emit(m_session.get(), signals[OPEN_WINDOW], 0, url.utf8().data(), &webView);
++        completionHandler(webView ? &webkitWebViewGetPage(webView) : nullptr);
++    }
++
++    GWeakPtr<WebKitNetworkSession> m_session;
++};
++
+ static void webkitNetworkSessionConstructed(GObject* object)
+ {
+     G_OBJECT_CLASS(webkit_network_session_parent_class)->constructed(object);
+@@ -145,6 +169,7 @@
+ 
+     priv->tlsErrorsPolicy = WEBKIT_TLS_ERRORS_POLICY_FAIL;
+     webkitWebsiteDataManagerGetDataStore(priv->websiteDataManager.get()).setIgnoreTLSErrors(false);
++    webkitWebsiteDataManagerGetDataStore(priv->websiteDataManager.get()).setClient(makeUniqueRef<NetworkSessionDataStoreClient>(WEBKIT_NETWORK_SESSION(object)));
+ }
+ 
+ static void webkit_network_session_class_init(WebKitNetworkSessionClass* sessionClass)
+@@ -217,6 +242,25 @@
+             nullptr,
+             G_TYPE_NONE, 1,
+             WEBKIT_TYPE_DOWNLOAD);
++
++    /**
++     * WebKitNetworkSession::open-window:
++     * @session: the #WebKitNetworkSession
++     * @uri: the address to open
++     *
++     * This signal is emitted when a service worker opens a window, e.g. after the user
++     * clicked one of its notifications.
++     *
++     * Returns: (transfer none) (nullable): the #WebKitWebView where @uri is being loaded, or %NULL.
++     */
++    signals[OPEN_WINDOW] =
++        g_signal_new("open-window",
++            G_TYPE_FROM_CLASS(gObjectClass),
++            G_SIGNAL_RUN_LAST,
++            0, nullptr, nullptr,
++            nullptr,
++            WEBKIT_TYPE_WEB_VIEW, 1,
++            G_TYPE_STRING);
+ }
+ 
+ void webkitNetworkSessionDownloadStarted(WebKitNetworkSession* session, WebKitDownload* download)
+--- a/Source/WebKit/UIProcess/API/glib/WebKitNotification.cpp
++++ b/Source/WebKit/UIProcess/API/glib/WebKitNotification.cpp
+@@ -55,6 +55,7 @@
+     CString title;
+     CString body;
+     CString tag;
++    CString origin;
+     guint64 id;
+ };
+ 
+@@ -275,6 +276,25 @@
+ }
+ 
+ /**
++ * webkit_notification_get_origin:
++ * @notification: a #WebKitNotification
++ *
++ * Obtains the security origin of what created the notification, like
++ * webkit_security_origin_to_string().
++ *
++ * Returns: the origin of the notification
++ */
++const gchar* webkit_notification_get_origin(WebKitNotification* notification)
++{
++    g_return_val_if_fail(WEBKIT_IS_NOTIFICATION(notification), nullptr);
++
++    if (notification->priv->origin.isNull())
++        notification->priv->origin = notification->priv->notification->data().originString.utf8();
++
++    return notification->priv->origin.data();
++}
++
++/**
+  * webkit_notification_close:
+  * @notification: a #WebKitNotification
+  *
+--- a/Source/WebKit/UIProcess/API/glib/WebKitNotification.h.in
++++ b/Source/WebKit/UIProcess/API/glib/WebKitNotification.h.in
+@@ -62,6 +62,9 @@
+ WEBKIT_API const gchar *
+ webkit_notification_get_tag                  (WebKitNotification *notification);
+ 
++WEBKIT_API const gchar *
++webkit_notification_get_origin               (WebKitNotification *notification);
++
+ WEBKIT_API void
+ webkit_notification_close                    (WebKitNotification *notification);
+ 
+--- a/Source/WebKit/UIProcess/API/glib/WebKitNotificationProvider.cpp
++++ b/Source/WebKit/UIProcess/API/glib/WebKitNotificationProvider.cpp
+@@ -30,6 +30,7 @@
+ #include "APIArray.h"
+ #include "APINotificationProvider.h"
+ #include "APINumber.h"
++#include "APISecurityOrigin.h"
+ #include "NotificationService.h"
+ #include "WebKitNotificationPrivate.h"
+ #include "WebKitWebContextPrivate.h"
+@@ -132,12 +133,6 @@
+ 
+ void WebKitNotificationProvider::show(WebPageProxy* page, WebNotification& webNotification, RefPtr<WebCore::NotificationResources>&& resources)
+ {
+-    if (!page || !m_webContext) {
+-        // FIXME: glib API needs to find their own solution to handling pageless notifications.
+-        show(webNotification, resources);
+-        return;
+-    }
+-
+     GRefPtr<WebKitNotification> notification = m_apiNotifications.get(webNotification.identifier());
+     if (!notification) {
+         withdrawAnyPreviousAPINotificationMatchingTag(webNotification.tag().utf8());
+@@ -147,13 +142,16 @@
+         m_apiNotifications.set(webNotification.identifier(), notification);
+     }
+ 
+-    auto* webView = webkitWebContextGetWebViewForPage(m_webContext, page);
+-    ASSERT(webView);
++    // Those of the service workers have no page
++    auto* webView = page && m_webContext ? webkitWebContextGetWebViewForPage(m_webContext, page) : nullptr;
++    bool handled = webView ? webkitWebViewEmitShowNotification(webView, notification.get())
++        : webkitWebContextEmitShowNotification(m_webContext ? m_webContext : webkit_web_context_get_default(), notification.get());
+ 
+-    if (webkitWebViewEmitShowNotification(webView, notification.get()))
++    if (handled)
+         m_notificationManager->providerDidShowNotification(webNotification.identifier());
+     else {
+         g_signal_handlers_disconnect_by_data(notification.get(), this);
++        m_apiNotifications.remove(webNotification.identifier());
+         show(webNotification, resources);
+     }
+ }
+@@ -197,7 +195,22 @@
+ 
+ void WebKitNotificationProvider::setNotificationPermissions(HashMap<String, bool>&& permissionsMap)
+ {
+-    m_notificationPermissions = WTF::move(permissionsMap);
++    auto previous = std::exchange(m_notificationPermissions, WTF::move(permissionsMap));
++
++    // Also for the web processes already running, which got the ones there were when they were launched
++    for (auto& [origin, allowed] : m_notificationPermissions) {
++        auto it = previous.find(origin);
++        if (it == previous.end() || it->value != allowed)
++            m_notificationManager->providerDidUpdateNotificationPolicy(API::SecurityOrigin::createFromString(origin).ptr(), allowed);
++    }
++
++    Vector<RefPtr<API::Object>> removed;
++    for (auto& origin : previous.keys()) {
++        if (!m_notificationPermissions.contains(origin))
++            removed.append(API::SecurityOrigin::createFromString(origin));
++    }
++    if (!removed.isEmpty())
++        m_notificationManager->providerDidRemoveNotificationPolicies(API::Array::create(WTF::move(removed)).ptr());
+ }
+ 
+ void WebKitNotificationProvider::didClickNotification(WebNotificationIdentifier notificationID)
+--- a/Source/WebKit/UIProcess/API/glib/WebKitWebContext.cpp
++++ b/Source/WebKit/UIProcess/API/glib/WebKitWebContext.cpp
+@@ -37,6 +37,7 @@
+ #include "WebKitInjectedBundleClient.h"
+ #include "WebKitMemoryPressureSettings.h"
+ #include "WebKitMemoryPressureSettingsPrivate.h"
++#include "WebKitNotificationPrivate.h"
+ #include "WebKitNotificationProvider.h"
+ #include "WebKitPrivate.h"
+ #include "WebKitProtocolHandler.h"
+@@ -148,6 +149,7 @@
+     INITIALIZE_NOTIFICATION_PERMISSIONS,
+     AUTOMATION_STARTED,
+     USER_MESSAGE_RECEIVED,
++    SHOW_NOTIFICATION,
+ 
+     LAST_SIGNAL
+ };
+@@ -680,6 +682,26 @@
+             G_TYPE_NONE, 0);
+ 
+     /**
++     * WebKitWebContext::show-notification:
++     * @context: the #WebKitWebContext
++     * @notification: a #WebKitNotification
++     *
++     * Like #WebKitWebView::show-notification, for the notifications without a page: the
++     * ones of service workers. It's emitted on the default context.
++     *
++     * Returns: %TRUE to stop other handlers from being invoked. %FALSE otherwise.
++     */
++    signals[SHOW_NOTIFICATION] =
++        g_signal_new("show-notification",
++            G_TYPE_FROM_CLASS(gObjectClass),
++            G_SIGNAL_RUN_LAST,
++            0,
++            g_signal_accumulator_true_handled, nullptr,
++            g_cclosure_marshal_generic,
++            G_TYPE_BOOLEAN, 1,
++            WEBKIT_TYPE_NOTIFICATION);
++
++    /**
+      * WebKitWebContext::initialize-notification-permissions:
+      * @context: the #WebKitWebContext
+      *
+@@ -2009,6 +2031,13 @@
+     return context->priv->timeZoneOverride.data();
+ }
+ 
++bool webkitWebContextEmitShowNotification(WebKitWebContext* context, WebKitNotification* notification)
++{
++    gboolean handled = FALSE;
++    g_signal_emit(context, signals[SHOW_NOTIFICATION], 0, notification, &handled);
++    return handled;
++}
++
+ void webkitWebContextInitializeNotificationPermissions(WebKitWebContext* context)
+ {
+     g_signal_emit(context, signals[INITIALIZE_NOTIFICATION_PERMISSIONS], 0);
+--- a/Source/WebKit/UIProcess/API/glib/WebKitWebContextPrivate.h
++++ b/Source/WebKit/UIProcess/API/glib/WebKitWebContextPrivate.h
+@@ -25,6 +25,7 @@
+ 
+ #pragma once
+ 
++#include "WebKitNotification.h"
+ #include "WebKitUserContentManager.h"
+ #include "WebKitWebContext.h"
+ #include "WebKitWebsitePolicies.h"
+@@ -40,6 +41,7 @@
+ WebKitWebView* webkitWebContextGetWebViewForPage(WebKitWebContext*, WebKit::WebPageProxy*);
+ GVariant* webkitWebContextInitializeWebProcessExtensions(WebKitWebContext*);
+ void webkitWebContextInitializeNotificationPermissions(WebKitWebContext*);
++bool webkitWebContextEmitShowNotification(WebKitWebContext*, WebKitNotification*);
+ #if ENABLE(REMOTE_INSPECTOR)
+ void webkitWebContextWillCloseAutomationSession(WebKitWebContext*);
+ #endif

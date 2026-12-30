@@ -343,6 +343,15 @@ void DOMFileSystem::getFile(ScriptExecutionContext& context, FileSystemFileEntry
         return completionCallback(Exception { ExceptionCode::NotFoundError, "Path does not exist"_s });
     auto virtualPath = fileEntry.virtualPath();
     auto fullPath = evaluatePath(virtualPath);
+#if PLATFORM(WPE)
+    // The file chosen or dropped by the user: the sandbox doesn't let this process look for it in the disk.
+    if (fullPath == m_file->path()) {
+        callOnMainThread([file = m_file, completionCallback = WTF::move(completionCallback)]() mutable {
+            completionCallback(WTF::move(file));
+        });
+        return;
+    }
+#endif
     m_workQueue->dispatch([fullPath = crossThreadCopy(WTF::move(fullPath)), virtualPath = crossThreadCopy(WTF::move(virtualPath)), context = Ref { context }, completionCallback = WTF::move(completionCallback)]() mutable {
         auto validatedVirtualPath = validatePathIsExpectedType(fullPath, WTF::move(virtualPath), FileSystem::FileType::Regular);
         callOnMainThread([fullPath = crossThreadCopy(WTF::move(fullPath)), validatedVirtualPath = crossThreadCopy(WTF::move(validatedVirtualPath)), context = WTF::move(context), completionCallback = WTF::move(completionCallback)]() mutable {

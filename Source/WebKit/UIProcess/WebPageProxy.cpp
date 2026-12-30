@@ -4326,7 +4326,46 @@ void WebPageProxy::performDragOperation(DragData& dragData, const String& dragSt
     for (auto& fileName : dragData.fileNames())
         protect(legacyMainFrameProcess())->addPreviouslyApprovedFileURL(URL::fileURLWithFileSystemPath(fileName));
 
-#if PLATFORM(GTK) || PLATFORM(WPE)
+#if PLATFORM(WPE)
+    auto filenames = dragData.asFilenames();
+    if (filenames.isEmpty()) {
+        performDragControllerAction(DragControllerAction::PerformDragOperation, dragData);
+        return;
+    }
+
+    bool opensFile = internals().currentDragHandlingMethod == DragHandlingMethod::PageLoad;
+    SelectionData selectionData { *dragData.platformData() };
+
+    // Pages can't list directories, as they don't see the disk: they would take them for empty files.
+    if (!opensFile && filenames.removeAllMatching([](auto& filename) { return FileSystem::fileTypeFollowingSymlinks(filename) == FileSystem::FileType::Directory; })) {
+        // Without files, the page could read the addresses of the directories.
+        if (filenames.isEmpty())
+            selectionData = { };
+        else
+            selectionData = { selectionData.text(), selectionData.markup(), selectionData.url(), selectionData.uriList(), Vector<String> { filenames }, nullptr, RefPtr { selectionData.customData() }, selectionData.canSmartReplace() };
+    }
+
+    for (auto& filename : filenames)
+        protect(legacyMainFrameProcess())->addPreviouslyApprovedFileURL(URL::fileURLWithFileSystemPath(filename));
+
+    // The page is told once the network process knows it can read them: using a file that isn't allowed yet may terminate
+    // its process. The data is copied, the caller doesn't keep it.
+    auto afterAllowed = [weakThis = WeakPtr { *this }, selectionData = WTF::move(selectionData), clientPosition = dragData.clientPosition(), globalPosition = dragData.globalPosition(), operations = dragData.draggingSourceOperationMask(), flags = dragData.flags()] mutable {
+        RefPtr protectedThis = weakThis.get();
+        if (!protectedThis)
+            return;
+
+        DragData dragData(&selectionData, clientPosition, globalPosition, operations, flags);
+        protectedThis->performDragControllerAction(DragControllerAction::PerformDragOperation, dragData);
+    };
+
+    // The page doesn't take them: the first one is opened instead, which needs access to its directory. Otherwise
+    // the page can only read these files.
+    if (opensFile)
+        protect(legacyMainFrameProcess())->assumeReadAccessToBaseURL(*this, dragData.asURL(), WTF::move(afterAllowed));
+    else
+        protect(protect(websiteDataStore())->networkProcess())->sendWithAsyncReply(Messages::NetworkProcess::AllowFilesAccessFromWebProcess(siteIsolatedProcess().coreProcessIdentifier(), filenames), WTF::move(afterAllowed));
+#elif PLATFORM(GTK)
     URL url { dragData.asURL() };
     if (url.protocolIsFile())
         protect(legacyMainFrameProcess())->assumeReadAccessToBaseURL(*this, url.string(), [] { });

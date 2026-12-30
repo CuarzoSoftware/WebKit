@@ -1,0 +1,89 @@
+diff -ruN a/Source/WebCore/dom/DataTransfer.cpp b/Source/WebCore/dom/DataTransfer.cpp
+--- a/Source/WebCore/dom/DataTransfer.cpp	2026-12-29 22:06:41.459163368 -0300
++++ b/Source/WebCore/dom/DataTransfer.cpp	2026-12-29 22:06:41.459163368 -0300
+@@ -266,7 +266,14 @@
+ {
+ #if PLATFORM(COCOA)
+     return !forDrag() || forFileDrag();
+-#elif PLATFORM(GTK) || PLATFORM(WPE)
++#elif PLATFORM(WPE)
++    // Only the files another application drags are in the pasteboard: View::startDrag() removes those of the drags
++    // started by pages, which otherwise could read any file by making the user drop it on them (CVE-2025-13947).
++    if (forDrag())
++        return forFileDrag();
++    // In-memory image paste does not access files on disk, so it is safe to allow.
++    return m_pasteboard && m_pasteboard->fileContentState() == Pasteboard::FileContentState::InMemoryImage;
++#elif PLATFORM(GTK)
+     // File drag access is disabled until https://webkit.org/b/271957 is resolved for GTK/WPE ports.
+     // In-memory image paste does not access files on disk, so it is safe to allow.
+     return !forDrag() && m_pasteboard && m_pasteboard->fileContentState() == Pasteboard::FileContentState::InMemoryImage;
+diff -ruN a/Source/WebCore/Modules/entriesapi/DOMFileSystem.cpp b/Source/WebCore/Modules/entriesapi/DOMFileSystem.cpp
+--- a/Source/WebCore/Modules/entriesapi/DOMFileSystem.cpp	2026-12-29 22:06:41.450163301 -0300
++++ b/Source/WebCore/Modules/entriesapi/DOMFileSystem.cpp	2026-12-29 22:06:41.452163316 -0300
+@@ -343,6 +343,15 @@
+         return completionCallback(Exception { ExceptionCode::NotFoundError, "Path does not exist"_s });
+     auto virtualPath = fileEntry.virtualPath();
+     auto fullPath = evaluatePath(virtualPath);
++#if PLATFORM(WPE)
++    // The file chosen or dropped by the user: the sandbox doesn't let this process look for it in the disk.
++    if (fullPath == m_file->path()) {
++        callOnMainThread([file = m_file, completionCallback = WTF::move(completionCallback)]() mutable {
++            completionCallback(WTF::move(file));
++        });
++        return;
++    }
++#endif
+     m_workQueue->dispatch([fullPath = crossThreadCopy(WTF::move(fullPath)), virtualPath = crossThreadCopy(WTF::move(virtualPath)), context = Ref { context }, completionCallback = WTF::move(completionCallback)]() mutable {
+         auto validatedVirtualPath = validatePathIsExpectedType(fullPath, WTF::move(virtualPath), FileSystem::FileType::Regular);
+         callOnMainThread([fullPath = crossThreadCopy(WTF::move(fullPath)), validatedVirtualPath = crossThreadCopy(WTF::move(validatedVirtualPath)), context = WTF::move(context), completionCallback = WTF::move(completionCallback)]() mutable {
+diff -ruN a/Source/WebKit/UIProcess/WebPageProxy.cpp b/Source/WebKit/UIProcess/WebPageProxy.cpp
+--- a/Source/WebKit/UIProcess/WebPageProxy.cpp	2026-12-29 22:06:41.469163442 -0300
++++ b/Source/WebKit/UIProcess/WebPageProxy.cpp	2026-12-29 22:06:41.470163450 -0300
+@@ -4326,7 +4326,46 @@
+     for (auto& fileName : dragData.fileNames())
+         protect(legacyMainFrameProcess())->addPreviouslyApprovedFileURL(URL::fileURLWithFileSystemPath(fileName));
+ 
+-#if PLATFORM(GTK) || PLATFORM(WPE)
++#if PLATFORM(WPE)
++    auto filenames = dragData.asFilenames();
++    if (filenames.isEmpty()) {
++        performDragControllerAction(DragControllerAction::PerformDragOperation, dragData);
++        return;
++    }
++
++    bool opensFile = internals().currentDragHandlingMethod == DragHandlingMethod::PageLoad;
++    SelectionData selectionData { *dragData.platformData() };
++
++    // Pages can't list directories, as they don't see the disk: they would take them for empty files.
++    if (!opensFile && filenames.removeAllMatching([](auto& filename) { return FileSystem::fileTypeFollowingSymlinks(filename) == FileSystem::FileType::Directory; })) {
++        // Without files, the page could read the addresses of the directories.
++        if (filenames.isEmpty())
++            selectionData = { };
++        else
++            selectionData = { selectionData.text(), selectionData.markup(), selectionData.url(), selectionData.uriList(), Vector<String> { filenames }, nullptr, RefPtr { selectionData.customData() }, selectionData.canSmartReplace() };
++    }
++
++    for (auto& filename : filenames)
++        protect(legacyMainFrameProcess())->addPreviouslyApprovedFileURL(URL::fileURLWithFileSystemPath(filename));
++
++    // The page is told once the network process knows it can read them: using a file that isn't allowed yet may terminate
++    // its process. The data is copied, the caller doesn't keep it.
++    auto afterAllowed = [weakThis = WeakPtr { *this }, selectionData = WTF::move(selectionData), clientPosition = dragData.clientPosition(), globalPosition = dragData.globalPosition(), operations = dragData.draggingSourceOperationMask(), flags = dragData.flags()] mutable {
++        RefPtr protectedThis = weakThis.get();
++        if (!protectedThis)
++            return;
++
++        DragData dragData(&selectionData, clientPosition, globalPosition, operations, flags);
++        protectedThis->performDragControllerAction(DragControllerAction::PerformDragOperation, dragData);
++    };
++
++    // The page doesn't take them: the first one is opened instead, which needs access to its directory. Otherwise
++    // the page can only read these files.
++    if (opensFile)
++        protect(legacyMainFrameProcess())->assumeReadAccessToBaseURL(*this, dragData.asURL(), WTF::move(afterAllowed));
++    else
++        protect(protect(websiteDataStore())->networkProcess())->sendWithAsyncReply(Messages::NetworkProcess::AllowFilesAccessFromWebProcess(siteIsolatedProcess().coreProcessIdentifier(), filenames), WTF::move(afterAllowed));
++#elif PLATFORM(GTK)
+     URL url { dragData.asURL() };
+     if (url.protocolIsFile())
+         protect(legacyMainFrameProcess())->assumeReadAccessToBaseURL(*this, url.string(), [] { });

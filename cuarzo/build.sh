@@ -37,7 +37,8 @@ nice ninja -C build -j$JOBS
 "
 
 # What's running would crash if its files were replaced
-if grep -lsF "$ROOT/install/" /proc/[0-9]*/maps > /dev/null; then
+# (not grep's exit status: it's an error if any process can't be read, even if others matched)
+if [ -n "$(grep -lsF "$ROOT/install/" /proc/[0-9]*/maps || true)" ]; then
     echo "WebKit is built, but not installed: it's in use. Close the apps that show web pages (Voyager, Mail) and run this again."
     exit 1
 fi

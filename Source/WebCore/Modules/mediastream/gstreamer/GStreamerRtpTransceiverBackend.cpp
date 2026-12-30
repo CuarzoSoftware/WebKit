@@ -76,6 +76,10 @@ Ref<GStreamerRtpSenderBackend> GStreamerRtpTransceiverBackend::createSenderBacke
 
 RTCRtpTransceiverDirection GStreamerRtpTransceiverBackend::direction() const
 {
+    // Pages can still ask once the connection is closed.
+    if (!m_rtcTransceiver)
+        return RTCRtpTransceiverDirection::Stopped;
+
     GstWebRTCRTPTransceiverDirection gstDirection;
     g_object_get(m_rtcTransceiver.get(), "direction", &gstDirection, nullptr);
     return toRTCRtpTransceiverDirection(gstDirection);
@@ -83,6 +87,9 @@ RTCRtpTransceiverDirection GStreamerRtpTransceiverBackend::direction() const
 
 std::optional<RTCRtpTransceiverDirection> GStreamerRtpTransceiverBackend::currentDirection() const
 {
+    if (!m_rtcTransceiver)
+        return RTCRtpTransceiverDirection::Stopped;
+
     GstWebRTCRTPTransceiverDirection gstDirection;
     g_object_get(m_rtcTransceiver.get(), "current-direction", &gstDirection, nullptr);
     if (!gstDirection)
@@ -93,6 +100,9 @@ std::optional<RTCRtpTransceiverDirection> GStreamerRtpTransceiverBackend::curren
 
 void GStreamerRtpTransceiverBackend::setDirection(RTCRtpTransceiverDirection direction)
 {
+    if (!m_rtcTransceiver)
+        return;
+
     auto gstDirection = fromRTCRtpTransceiverDirection(direction);
 #ifndef GST_DISABLE_GST_DEBUG
     auto directionString = GMallocString::unsafeAdoptFromUTF8(g_enum_to_string(GST_TYPE_WEBRTC_RTP_TRANSCEIVER_DIRECTION, gstDirection));
@@ -103,6 +113,9 @@ void GStreamerRtpTransceiverBackend::setDirection(RTCRtpTransceiverDirection dir
 
 String GStreamerRtpTransceiverBackend::mid()
 {
+    if (!m_rtcTransceiver)
+        return { };
+
     GUniqueOutPtr<char> mid;
     g_object_get(m_rtcTransceiver.get(), "mid", &mid.outPtr(), nullptr);
     return String::fromUTF8(mid.get());

@@ -200,7 +200,8 @@ private:
     Seconds statsLogInterval(Seconds) const;
 #endif
 
-    void linkOutgoingSources(GstSDPMessage*, DescriptionType);
+    void linkOutgoingSources(GstSDPMessage*, DescriptionType, RTCSdpType);
+    void startOfferedSources(const GstSDPMessage*);
 
     String trackIdFromSDPMedia(const GstSDPMedia&);
 
@@ -245,6 +246,15 @@ private:
 
 
     Vector<RefPtr<RealtimeOutgoingMediaSourceGStreamer>> m_unlinkedOutgoingSources;
+
+    // Those in our offers, until the answer tells the codecs they can use.
+    struct OfferedSource {
+        RefPtr<RealtimeOutgoingMediaSourceGStreamer> source;
+        unsigned mLineIndex;
+        String mid;
+        GRefPtr<GstCaps> codecs;
+    };
+    Vector<OfferedSource> m_offeredSources;
 
     bool m_isGatheringRTCLogs { false };
 

@@ -245,15 +245,17 @@
      }), this);
      g_signal_connect_swapped(m_webrtcBin.get(), "pad-removed", G_CALLBACK(+[](GStreamerMediaEndpoint* endPoint, GstPad* pad) {
          // Ignore outgoing pad notifications.
-@@ -374,6 +375,7 @@
+@@ -373,7 +374,9 @@
+         peerConnectionBackend->tearDown();
      gst_element_set_state(m_pipeline.get(), GST_STATE_NULL);
  
++    m_offeredSources.clear();
      m_trackProcessors.clear();
 +    m_unannouncedPads.clear();
      m_incomingDataChannels.clear();
      m_remoteStreamsById.clear();
      m_webrtcBin = nullptr;
-@@ -418,6 +420,37 @@
+@@ -418,6 +421,37 @@
      gst_element_release_request_pad(m_webrtcBin.get(), peer.get());
  }
  
@@ -291,7 +293,7 @@
  bool GStreamerMediaEndpoint::setConfiguration(MediaEndpointConfiguration& configuration)
  {
      auto peerConnectionBackend = this->peerConnectionBackend();
-@@ -462,8 +495,7 @@
+@@ -462,8 +496,7 @@
          }
      }
  
@@ -301,7 +303,7 @@
  
      gst_element_set_state(m_pipeline.get(), GST_STATE_READY);
      GST_DEBUG_OBJECT(m_pipeline.get(), "End-point ready");
-@@ -688,7 +720,151 @@
+@@ -688,7 +721,151 @@
      return states;
  }
  
@@ -450,11 +452,11 @@
 +    }
 +}
 +
-+void GStreamerMediaEndpoint::linkOutgoingSources(GstSDPMessage* sdpMessage, DescriptionType descriptionType)
++void GStreamerMediaEndpoint::linkOutgoingSources(GstSDPMessage* sdpMessage, DescriptionType descriptionType, RTCSdpType sdpType)
  {
      unsigned totalMedias = gst_sdp_message_medias_len(sdpMessage);
  #ifndef GST_DISABLE_GST_DEBUG
-@@ -711,7 +887,13 @@
+@@ -711,7 +888,13 @@
              continue;
          }
  
@@ -469,16 +471,80 @@
  
          GST_DEBUG_OBJECT(m_pipeline.get(), "Looking-up outgoing source with msid %s in %zu unlinked sources", msid.utf8(), m_unlinkedOutgoingSources.size());
          m_unlinkedOutgoingSources.removeFirstMatching([&, msid = String(msid.span())](auto& source) -> bool {
-@@ -728,6 +910,8 @@
+@@ -728,6 +911,9 @@
              }
  
              auto allowedCaps = capsFromSDPMedia(media);
 +            if (isRemote)
 +                setMsidInCaps(allowedCaps, *source);
++            GRefPtr codecs = allowedCaps;
              source->configure(WTF::move(allowedCaps));
              if (!source->pad()) {
                  auto rtpCaps = source->rtpCaps();
-@@ -781,6 +965,8 @@
+@@ -741,6 +927,12 @@
+                 return true;
+             }
+ 
++            if (!isRemote && sdpType == RTCSdpType::Offer) {
++                source->waitForAnswer();
++                m_offeredSources.append({ source, i, String::fromUTF8(gst_sdp_media_get_attribute_val(media, "mid")), WTF::move(codecs) });
++                return true;
++            }
++
+             source->link();
+             callOnMainThreadAndWait([&] {
+                 source->start();
+@@ -750,6 +942,49 @@
+     }
+ }
+ 
++// The codecs of our offer the answer has too, in the order of the answer.
++static GRefPtr<GstCaps> negotiatedCodecs(const GRefPtr<GstCaps>& offeredCodecs, const GstSDPMedia* answer)
++{
++    GRefPtr codecs = adoptGRef(gst_caps_new_empty());
++    for (unsigned i = 0; i < gst_sdp_media_formats_len(answer); i++) {
++        auto format = parseInteger<int>(StringView::fromLatin1(gst_sdp_media_get_format(answer, i)));
++        if (!format)
++            continue;
++        for (unsigned ii = 0; ii < gst_caps_get_size(offeredCodecs.get()); ii++) {
++            const auto* structure = gst_caps_get_structure(offeredCodecs.get(), ii);
++            if (gstStructureGet<int>(structure, "payload"_s) != format)
++                continue;
++            auto name = gstStructureGetString(structure, "encoding-name"_s);
++            if (name != "RTX"_s && name != "RED"_s && name != "ULPFEC"_s)
++                gst_caps_append_structure(codecs.get(), gst_structure_copy(structure));
++            break;
++        }
++    }
++    return codecs;
++}
++
++void GStreamerMediaEndpoint::startOfferedSources(const GstSDPMessage* answer)
++{
++    m_offeredSources.removeAllMatching([&](auto& offered) -> bool {
++        const GstSDPMedia* media = nullptr;
++        for (unsigned i = 0; i < gst_sdp_message_medias_len(answer) && !media; i++) {
++            const auto* candidate = gst_sdp_message_get_media(answer, i);
++            const auto* mid = gst_sdp_media_get_attribute_val(candidate, "mid");
++            if (mid && !offered.mid.isEmpty() ? String::fromUTF8(mid) == offered.mid : i == offered.mLineIndex)
++                media = candidate;
++        }
++
++        // Those rejected keep waiting, another answer could accept them.
++        if (!media || !gst_sdp_media_get_port(media))
++            return false;
++
++        callOnMainThreadAndWait([&] {
++            offered.source->startWithNegotiatedCodecs(negotiatedCodecs(offered.codecs, media));
++        });
++        return true;
++    });
++}
++
+ void GStreamerMediaEndpoint::doSetLocalDescription(const RTCSessionDescription* description)
+ {
+     RefPtr initialDescription = description;
+@@ -781,6 +1016,8 @@
  
              GUniqueOutPtr<GstWebRTCSessionDescription> sessionDescription;
              gst_structure_get(reply, "offer", GST_TYPE_WEBRTC_SESSION_DESCRIPTION, &sessionDescription.outPtr(), nullptr);
@@ -487,12 +553,14 @@
              initialDescription = RTCSessionDescription::create(RTCSdpType::Offer, sdpAsString(sessionDescription->sdp));
              break;
          }
-@@ -842,7 +1028,21 @@
+@@ -842,7 +1079,23 @@
          }
  
          // Make sure each outgoing media source is configured using the proposed codec and linked to webrtcbin.
 -        linkOutgoingSources(sdpMessage.get());
-+        linkOutgoingSources(sdpMessage.get(), DescriptionType::Local);
++        linkOutgoingSources(sdpMessage.get(), DescriptionType::Local, initialDescription->type());
++        if (initialDescription->type() == RTCSdpType::Answer)
++            startOfferedSources(sdpMessage.get());
 +
 +        for (unsigned i = 0; i < gst_sdp_message_medias_len(sdpMessage.get()); i++) {
 +            const auto* media = gst_sdp_message_get_media(sdpMessage.get(), i);
@@ -510,7 +578,7 @@
      }
  
      if (!m_unlinkedOutgoingSources.isEmpty())
-@@ -990,8 +1190,18 @@
+@@ -990,8 +1243,20 @@
                  return;
              }
          }
@@ -526,11 +594,13 @@
 +
          // Make sure each outgoing media source is configured using the proposed codec and linked to webrtcbin.
 -        linkOutgoingSources(sdpMessage.get());
-+        linkOutgoingSources(sdpMessage.get(), DescriptionType::Remote);
++        linkOutgoingSources(sdpMessage.get(), DescriptionType::Remote, description.type());
++        if (description.type() == RTCSdpType::Answer || description.type() == RTCSdpType::Pranswer)
++            startOfferedSources(sdpMessage.get());
      }
  
      setDescription(&description, DescriptionType::Remote, [protectedThis = Ref(*this), this, initialSDP = WTF::move(initialSDP), localDescriptionSdp = WTF::move(localDescriptionSdp), localDescriptionSdpType = WTF::move(localDescriptionSdpType)](const GstSDPMessage& message) {
-@@ -1080,6 +1290,51 @@
+@@ -1080,6 +1345,51 @@
  
  WEBKIT_DEFINE_ASYNC_DATA_STRUCT(SetDescriptionCallData)
  
@@ -582,7 +652,7 @@
  void GStreamerMediaEndpoint::setDescription(const RTCSessionDescription* description, DescriptionType descriptionType, Function<void(const GstSDPMessage&)>&& successCallback, Function<void(const GError*)>&& failureCallback)
  {
      GST_DEBUG_OBJECT(m_webrtcBin.get(), "Setting %s description", descriptionType == DescriptionType::Local ? "local" : "remote");
-@@ -1107,6 +1362,9 @@
+@@ -1107,6 +1417,9 @@
                  return;
              }
              if (descriptionType == DescriptionType::Remote) {
@@ -592,7 +662,7 @@
                  GUniqueOutPtr<GstWebRTCSessionDescription> currentDescription;
  
                  g_object_get(m_webrtcBin.get(), "current-remote-description", &currentDescription.outPtr(), nullptr);
-@@ -1228,7 +1486,7 @@
+@@ -1228,7 +1541,7 @@
  {
      GST_DEBUG_OBJECT(m_pipeline.get(), "Requesting sink pad for %" GST_PTR_FORMAT " and mediaStreamID %s", allowedCaps.get(), mediaStreamID.ascii().data());
      GRefPtr caps = adoptGRef(gst_caps_copy(allowedCaps.get()));
@@ -601,7 +671,7 @@
      unsigned i = 0;
      while (i < gst_caps_get_size(caps.get())) {
          auto* structure = gst_caps_get_structure(caps.get(), i);
-@@ -1240,10 +1498,8 @@
+@@ -1240,10 +1553,8 @@
          if (auto encodingName = gstStructureGetString(structure, "encoding-name"_s))
              payloadType = payloadTypeForEncodingName(encodingName.span());
  
@@ -614,7 +684,17 @@
          if (!payloadType) {
              GST_WARNING_OBJECT(m_pipeline.get(), "Payload type will not fit in SDP offer. Removing codec from preferences: %" GST_PTR_FORMAT, structure);
              gst_caps_remove_structure(caps.get(), i);
-@@ -1380,6 +1636,7 @@
+@@ -1353,6 +1664,9 @@
+ void GStreamerMediaEndpoint::removeTrack(GStreamerRtpSenderBackend& sender)
+ {
+     GST_DEBUG_OBJECT(m_pipeline.get(), "Removing track");
++    m_offeredSources.removeAllMatching([&](auto& offered) {
++        return offered.source->sender().get() == sender.rtcSender();
++    });
+     sender.stopSource();
+     onNegotiationNeeded();
+ }
+@@ -1380,6 +1694,7 @@
          auto source = RealtimeOutgoingAudioSourceGStreamer::create(m_ssrcGenerator, mediaStreamId, track);
          configureSource(source.get(), nullptr);
  
@@ -622,7 +702,7 @@
          source->configure(WTF::move(allowedCaps));
          auto rtpCaps = source->rtpCaps();
          auto sinkPad = requestPad(rtpCaps, source->mediaStreamID());
-@@ -1390,6 +1647,7 @@
+@@ -1390,6 +1705,7 @@
          auto source = RealtimeOutgoingVideoSourceGStreamer::create(m_ssrcGenerator, mediaStreamId, track);
          configureSource(source.get(), nullptr);
  
@@ -630,7 +710,7 @@
          source->configure(WTF::move(allowedCaps));
          auto rtpCaps = source->rtpCaps();
          auto sinkPad = requestPad(rtpCaps, source->mediaStreamID());
-@@ -1413,6 +1671,7 @@
+@@ -1413,6 +1729,7 @@
      RefPtr<GStreamerMediaEndpoint> endPoint;
      RTCSdpType sdpType;
      String pendingRemoteDescription;
@@ -638,7 +718,7 @@
  };
  WEBKIT_DEFINE_ASYNC_DATA_STRUCT(GStreamerMediaEndpointHolder)
  
-@@ -1425,6 +1684,8 @@
+@@ -1425,6 +1742,8 @@
      auto* holder = createGStreamerMediaEndpointHolder();
      holder->endPoint = this;
      holder->sdpType = isInitiator ? RTCSdpType::Offer : RTCSdpType::Answer;
@@ -647,7 +727,7 @@
  
      if (holder->sdpType == RTCSdpType::Answer) {
          if (auto pendingRemoteDescription = fetchDescription(m_webrtcBin.get(), "pending-remote"_s))
-@@ -1456,8 +1717,11 @@
+@@ -1456,8 +1775,11 @@
          if (holder->sdpType == RTCSdpType::Answer) {
              auto updatedAnswer = holder->endPoint->completeSDPAnswer(holder->pendingRemoteDescription, sessionDescription->sdp);
              description.reset(gst_webrtc_session_description_new(sessionDescription->type, updatedAnswer.release()));
@@ -660,19 +740,12 @@
  
          holder->endPoint->createSessionDescriptionSucceeded(WTF::move(description));
      }, holder, reinterpret_cast<GDestroyNotify>(destroyGStreamerMediaEndpointHolder)));
-@@ -1603,40 +1867,14 @@
+@@ -1603,40 +1925,14 @@
              return;
      }
  
 -    m_pendingIncomingTracks.append(&track.privateTrack());
-+    // Each track starts by itself. Meeting servers negotiate receivers that may never get data, waiting for all of them
-+    // would leave the others without starting.
-+    GST_DEBUG_OBJECT(m_pipeline.get(), "Incoming stream %s has track %s ready, notifying observers", data.mediaStreamId.ascii().data(), track.privateTrack().id().utf8().data());
-+    ALWAYS_LOG(LOGIDENTIFIER, "Data flow started on track "_s, track.privateTrack().id());
-+    Ref privateTrack = track.privateTrack();
-+    privateTrack->dataFlowStarted();
-+    privateTrack->source().setMuted(false);
- 
+-
 -    unsigned totalExpectedMediaTracks = 0;
 -    forEachTransceiver(m_webrtcBin, [&](auto&& transceiver) -> bool {
 -        GstWebRTCRTPTransceiverDirection direction;
@@ -703,12 +776,19 @@
 -        track->dataFlowStarted();
 -        track->source().setMuted(false);
 -    }
--
++    // Each track starts by itself. Meeting servers negotiate receivers that may never get data, waiting for all of them
++    // would leave the others without starting.
++    GST_DEBUG_OBJECT(m_pipeline.get(), "Incoming stream %s has track %s ready, notifying observers", data.mediaStreamId.ascii().data(), track.privateTrack().id().utf8().data());
++    ALWAYS_LOG(LOGIDENTIFIER, "Data flow started on track "_s, track.privateTrack().id());
++    Ref privateTrack = track.privateTrack();
++    privateTrack->dataFlowStarted();
++    privateTrack->source().setMuted(false);
+ 
 -    m_pendingIncomingTracks.clear();
      gst_element_set_state(m_pipeline.get(), GST_STATE_PLAYING);
  }
  
-@@ -1661,6 +1899,106 @@
+@@ -1661,6 +1957,106 @@
      source.setMuted(false);
  }
  
@@ -815,7 +895,7 @@
  void GStreamerMediaEndpoint::connectPad(GstPad* pad)
  {
      GRefPtr caps = adoptGRef(gst_pad_get_current_caps(pad));
-@@ -1697,38 +2035,24 @@
+@@ -1697,38 +2093,24 @@
      notImplemented();
  }
  
@@ -865,7 +945,7 @@
  }
  
  ExceptionOr<GStreamerMediaEndpoint::Backends> GStreamerMediaEndpoint::createTransceiverBackends(const String& kind, const RTCRtpTransceiverInit& init, GStreamerRtpSenderBackend::Source&& source, PeerConnectionBackend::IgnoreNegotiationNeededFlag ignoreNegotiationNeededFlag)
-@@ -1814,24 +2138,33 @@
+@@ -1814,24 +2196,33 @@
          }, [](std::nullptr_t&) { });
      }
      StringBuilder msidBuilder;
@@ -903,7 +983,7 @@
          if (msidSet)
              return;
          if (msid.isEmpty())
-@@ -1840,6 +2173,40 @@
+@@ -1840,6 +2231,40 @@
          msidSet = true;
      });
  
@@ -944,7 +1024,7 @@
  #ifndef GST_DISABLE_GST_DEBUG
      auto desc = GMallocString::unsafeAdoptFromUTF8(g_enum_to_string(GST_TYPE_WEBRTC_RTP_TRANSCEIVER_DIRECTION, direction));
      GST_DEBUG_OBJECT(m_pipeline.get(), "Adding %s transceiver for payload %" GST_PTR_FORMAT, desc.utf8(), caps.get());
-@@ -2350,6 +2717,15 @@
+@@ -2350,6 +2775,15 @@
  
      TrackIds ids { previousId, newId, false };
      forEachTransceiver(m_webrtcBin, [&](auto&& transceiver) -> bool {
@@ -960,7 +1040,7 @@
          GRefPtr<GstCaps> caps;
          g_object_get(transceiver.get(), "codec-preferences", &caps.outPtr(), nullptr);
  
-@@ -2546,6 +2922,8 @@
+@@ -2546,6 +2980,8 @@
  
      for (auto& transceiver : currentTransceivers)
          peerConnectionBackend->removeTransceiver(transceiver);
@@ -969,7 +1049,7 @@
  }
  
  GUniquePtr<GstStructure> GStreamerMediaEndpoint::preprocessStats(const GRefPtr<GstPad>& pad, const GstStructure* stats)
-@@ -2997,8 +3375,37 @@
+@@ -2997,8 +3433,37 @@
              if (!sdpMediaHasRTPHeaderExtension(media, tokens[1]))
                  gst_sdp_media_add_attribute(media, attribute->key, attribute->value);
          }
@@ -1045,16 +1125,17 @@
  
      ExceptionOr<Backends> createTransceiverBackends(const String& kind, const RTCRtpTransceiverInit&, GStreamerRtpSenderBackend::Source&&, PeerConnectionBackend::IgnoreNegotiationNeededFlag);
  
-@@ -189,7 +200,7 @@
+@@ -189,7 +200,8 @@
      Seconds statsLogInterval(Seconds) const;
  #endif
  
 -    void linkOutgoingSources(GstSDPMessage*);
-+    void linkOutgoingSources(GstSDPMessage*, DescriptionType);
++    void linkOutgoingSources(GstSDPMessage*, DescriptionType, RTCSdpType);
++    void startOfferedSources(const GstSDPMessage*);
  
      String trackIdFromSDPMedia(const GstSDPMedia&);
  
-@@ -204,6 +215,7 @@
+@@ -204,6 +216,7 @@
      Ref<GStreamerStatsCollector> m_statsCollector;
  
      uint32_t m_negotiationNeededEventId { 0 };
@@ -1062,7 +1143,7 @@
  
  #if !RELEASE_LOG_DISABLED
      Timer m_statsLogTimer;
-@@ -222,9 +234,15 @@
+@@ -222,12 +235,27 @@
      using SSRC = unsigned;
      HashMap<SSRC, RefPtr<GStreamerIncomingTrackProcessor>> m_trackProcessors;
  
@@ -1079,7 +1160,19 @@
  
      Vector<RefPtr<RealtimeOutgoingMediaSourceGStreamer>> m_unlinkedOutgoingSources;
  
-@@ -245,6 +263,18 @@
++    // Those in our offers, until the answer tells the codecs they can use.
++    struct OfferedSource {
++        RefPtr<RealtimeOutgoingMediaSourceGStreamer> source;
++        unsigned mLineIndex;
++        String mid;
++        GRefPtr<GstCaps> codecs;
++    };
++    Vector<OfferedSource> m_offeredSources;
++
+     bool m_isGatheringRTCLogs { false };
+ 
+     void maybeInsertNetSimForElement(GstBin*, GstElement*);
+@@ -245,6 +273,18 @@
      HashMap<uint32_t, GRefPtr<GstBuffer>> m_inputBuffers;
  
      RTPHeaderExtensionMapping m_rtpHeaderExtensions;
@@ -1111,7 +1204,48 @@
      // more than one PeerConnection is created, we register a single observer.
 --- a/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransceiverBackend.cpp
 +++ b/Source/WebCore/Modules/mediastream/gstreamer/GStreamerRtpTransceiverBackend.cpp
-@@ -120,7 +120,7 @@
+@@ -76,6 +76,10 @@
+ 
+ RTCRtpTransceiverDirection GStreamerRtpTransceiverBackend::direction() const
+ {
++    // Pages can still ask once the connection is closed.
++    if (!m_rtcTransceiver)
++        return RTCRtpTransceiverDirection::Stopped;
++
+     GstWebRTCRTPTransceiverDirection gstDirection;
+     g_object_get(m_rtcTransceiver.get(), "direction", &gstDirection, nullptr);
+     return toRTCRtpTransceiverDirection(gstDirection);
+@@ -83,6 +87,9 @@
+ 
+ std::optional<RTCRtpTransceiverDirection> GStreamerRtpTransceiverBackend::currentDirection() const
+ {
++    if (!m_rtcTransceiver)
++        return RTCRtpTransceiverDirection::Stopped;
++
+     GstWebRTCRTPTransceiverDirection gstDirection;
+     g_object_get(m_rtcTransceiver.get(), "current-direction", &gstDirection, nullptr);
+     if (!gstDirection)
+@@ -93,6 +100,9 @@
+ 
+ void GStreamerRtpTransceiverBackend::setDirection(RTCRtpTransceiverDirection direction)
+ {
++    if (!m_rtcTransceiver)
++        return;
++
+     auto gstDirection = fromRTCRtpTransceiverDirection(direction);
+ #ifndef GST_DISABLE_GST_DEBUG
+     auto directionString = GMallocString::unsafeAdoptFromUTF8(g_enum_to_string(GST_TYPE_WEBRTC_RTP_TRANSCEIVER_DIRECTION, gstDirection));
+@@ -103,6 +113,9 @@
+ 
+ String GStreamerRtpTransceiverBackend::mid()
+ {
++    if (!m_rtcTransceiver)
++        return { };
++
+     GUniqueOutPtr<char> mid;
+     g_object_get(m_rtcTransceiver.get(), "mid", &mid.outPtr(), nullptr);
+     return String::fromUTF8(mid.get());
+@@ -120,7 +133,7 @@
      return m_isStopped;
  }
  
@@ -1120,7 +1254,7 @@
  {
      if (!codec.mimeType.startsWith("video/"_s) && !codec.mimeType.startsWith("audio/"_s))
          return Exception { ExceptionCode::InvalidModificationError, "RTCRtpCodec bad mimeType"_s };
-@@ -129,10 +129,9 @@
+@@ -129,10 +142,9 @@
      const auto mediaType = components[0];
      const auto codecName = components[1];
  
@@ -1134,7 +1268,7 @@
  
      if (!codec.sdpFmtpLine.isEmpty()) {
          // Forward each fmtp attribute as <fmtp-name> in the caps so that the downstream
-@@ -161,16 +160,35 @@
+@@ -161,16 +173,35 @@
      GRefPtr<GstCaps> currentCaps;
      g_object_get(m_rtcTransceiver.get(), "codec-preferences", &currentCaps.outPtr(), nullptr);
      GST_TRACE_OBJECT(m_rtcTransceiver.get(), "Current codec preferences: %" GST_PTR_FORMAT, currentCaps.get());
@@ -1171,7 +1305,7 @@
                  return true;
  
              extensions.add(key, byteCast<char8_t>(unsafeSpan(g_value_get_string(value))));
-@@ -179,13 +197,20 @@
+@@ -179,13 +210,20 @@
      }
  
      GRefPtr gstCodecs = adoptGRef(gst_caps_new_empty());
@@ -1194,7 +1328,7 @@
  
          // Restore extensions data on the first codec. It might be useful to do in the others too.
          if (!extensions.isEmpty()) {
-@@ -195,6 +220,9 @@
+@@ -195,6 +233,9 @@
          }
          gst_caps_append(gstCodecs.get(), codecCaps.leakRef());
      }
@@ -1958,6 +2092,15 @@
      GST_DEBUG_OBJECT(m_bin.get(), "Created mid extension %" GST_PTR_FORMAT, m_midExtension.get());
      g_object_set(m_midExtension.get(), "mid", mid.utf8().data(), nullptr);
      g_signal_emit_by_name(m_payloader.get(), "add-extension", m_midExtension.get());
+@@ -213,7 +236,7 @@
+ 
+ void GStreamerRTPPacketizer::setSequenceNumberOffset(unsigned number)
+ {
+-    g_object_set(m_payloader.get(), "seqnum-offset", G_TYPE_UINT, number, nullptr);
++    g_object_set(m_payloader.get(), "seqnum-offset", number, nullptr);
+ }
+ 
+ struct ExtensionIdHolder {
 @@ -242,6 +265,30 @@
      return result;
  }
@@ -2368,7 +2511,18 @@
  } // namespace WebCore
 --- a/Source/WebCore/platform/mediastream/gstreamer/GStreamerVideoRTPPacketizer.cpp
 +++ b/Source/WebCore/platform/mediastream/gstreamer/GStreamerVideoRTPPacketizer.cpp
-@@ -134,14 +134,17 @@
+@@ -85,6 +85,10 @@
+         gst_util_set_object_arg(G_OBJECT(payloader.get()), "aggregate-mode", "zero-latency");
+         g_object_set(payloader.get(), "config-interval", -1, nullptr);
+ 
++        // The encoders only make the constrained variant, which any decoder of the baseline profile can play.
++        if (gstStructureGetString(codecParameters.get(), "profile"_s) == "baseline"_s)
++            gst_structure_set(codecParameters.get(), "profile", G_TYPE_STRING, "constrained-baseline", nullptr);
++
+         auto profileLevelID = gstStructureGetString(codecParameters.get(), "profile-level-id"_s);
+         if (!profileLevelID.isEmpty()) {
+             codec = makeString("avc1."_s, profileLevelID);
+@@ -134,14 +138,17 @@
          payloadType = gstStructureGet<int>(encodingParameters.get(), "payload"_s);
  
      GRefPtr<GstElement> encoder = gst_element_factory_make("webkitvideoencoder", nullptr);
@@ -2389,7 +2543,7 @@
  
      GRefPtr rtpCaps = adoptGRef(gst_caps_new_empty());
      gst_caps_append_structure(rtpCaps.get(), codecParameters.release());
-@@ -163,25 +166,29 @@
+@@ -163,25 +170,29 @@
      gst_bin_add_many(GST_BIN_CAST(m_bin.get()), m_videoRate.get(), m_frameRateCapsFilter.get(), nullptr);
  
      auto lastIdentifier = findLastExtensionId(rtpCaps.get());
@@ -2429,7 +2583,7 @@
  
      gst_element_link_many(m_inputQueue.get(), m_videoRate.get(), m_frameRateCapsFilter.get(), m_encoder.get(), m_payloader.get(), m_capsFilter.get(), m_outputQueue.get(), m_valve.get(), nullptr);
  }
-@@ -205,19 +212,29 @@
+@@ -205,19 +216,29 @@
  
              GRefPtr caps = adoptGRef(gst_caps_new_simple("video/x-raw", "framerate", GST_TYPE_FRACTION, numerator, denominator, nullptr));
              g_object_set(m_frameRateCapsFilter.get(), "caps", caps.get(), nullptr);
@@ -2575,7 +2729,103 @@
      m_tee = gst_element_factory_make("tee", nullptr);
  
      m_rtpFunnel = gst_element_factory_make("rtpfunnel", nullptr);
-@@ -406,32 +471,6 @@
+@@ -168,7 +233,8 @@
+ {
+     GST_DEBUG_OBJECT(m_bin.get(), "Stopping outgoing source %" GST_PTR_FORMAT, m_outgoingSource.get());
+ 
+-    if (!m_outgoingSource && !m_fallbackSource) {
++    // Nothing flows yet while waiting for the answer, so the end of the stream wouldn't arrive.
++    if (m_isWaitingForAnswer || (!m_outgoingSource && !m_fallbackSource)) {
+         callback();
+         return;
+     }
+@@ -335,6 +401,57 @@
+     g_object_get(m_transceiver.get(), "codec-preferences", &codecPreferences.outPtr(), nullptr);
+     GST_DEBUG_OBJECT(m_bin.get(), "Codec preferences changed on transceiver %" GST_PTR_FORMAT " to: %" GST_PTR_FORMAT, m_transceiver.get(), codecPreferences.get());
+ 
++    if (!replacePacketizers(WTF::move(codecPreferences)) || m_isWaitingForAnswer)
++        return;
++
++    gst_bin_sync_children_states(GST_BIN_CAST(m_bin.get()));
++    gst_element_sync_state_with_parent(m_bin.get());
++    dumpBinToDotFile(m_bin, "outgoing-media-new-codec-prefs"_s);
++    m_isStopped = false;
++}
++
++void RealtimeOutgoingMediaSourceGStreamer::waitForAnswer()
++{
++    GST_DEBUG_OBJECT(m_bin.get(), "Waiting for the answer to start");
++    m_isWaitingForAnswer = true;
++    gst_element_set_locked_state(m_bin.get(), TRUE);
++}
++
++void RealtimeOutgoingMediaSourceGStreamer::startWithNegotiatedCodecs(GRefPtr<GstCaps>&& codecs)
++{
++    if (!m_isWaitingForAnswer || !m_bin || !m_webrtcSinkPad)
++        return;
++
++    GST_DEBUG_OBJECT(m_bin.get(), "Negotiated codecs: %" GST_PTR_FORMAT, codecs.get());
++    if (codecs && !gst_caps_is_empty(codecs.get())) {
++        // The first codec is the one the other side prefers. It can be there several times, with different profiles: keep the
++        // current one if it's among them.
++        auto currentPayloadType = m_packetizers.isEmpty() ? std::nullopt : m_packetizers.first()->payloadType();
++        auto preferredName = gstStructureGetString(gst_caps_get_structure(codecs.get(), 0), "encoding-name"_s);
++        bool isCurrent = false;
++        for (unsigned i = 0; currentPayloadType && !isCurrent && i < gst_caps_get_size(codecs.get()); i++) {
++            const auto* structure = gst_caps_get_structure(codecs.get(), i);
++            isCurrent = gstStructureGet<int>(structure, "payload"_s) == currentPayloadType && gstStructureGetString(structure, "encoding-name"_s) == preferredName;
++        }
++        if (!isCurrent && replacePacketizers(WTF::move(codecs))) {
++            // The next offers have to list the codec in use.
++            auto caps = rtpCaps();
++            g_signal_handlers_block_matched(m_transceiver.get(), G_SIGNAL_MATCH_DATA, 0, 0, nullptr, nullptr, this);
++            g_object_set(m_transceiver.get(), "codec-preferences", caps.get(), nullptr);
++            g_signal_handlers_unblock_matched(m_transceiver.get(), G_SIGNAL_MATCH_DATA, 0, 0, nullptr, nullptr, this);
++        }
++    } else
++        GST_WARNING_OBJECT(m_bin.get(), "The answer has none of the codecs offered");
++
++    m_isWaitingForAnswer = false;
++    gst_element_set_locked_state(m_bin.get(), FALSE);
++    link();
++    start();
++}
++
++// Only for sources that are not running.
++bool RealtimeOutgoingMediaSourceGStreamer::replacePacketizers(GRefPtr<GstCaps>&& codecPreferences)
++{
+     HashMap<int, unsigned> payloaderStates;
+     while (!m_packetizers.isEmpty()) {
+         RefPtr packetizer = m_packetizers.takeLast();
+@@ -359,10 +476,13 @@
+ 
+     if (!configurePacketizers(WTF::move(codecPreferences))) {
+         GST_ERROR_OBJECT(m_bin.get(), "Unable to link encoder to webrtcbin");
+-        return;
++        return false;
+     }
+ 
+     for (auto& packetizer : m_packetizers) {
++        if (!m_mid.isEmpty())
++            packetizer->ensureMidExtension(m_mid);
++
+         auto payloadType = packetizer->payloadType();
+         if (!payloadType)
+             continue;
+@@ -370,11 +490,7 @@
+             continue;
+         packetizer->setSequenceNumberOffset(payloaderStates.get(*payloadType));
+     }
+-
+-    gst_bin_sync_children_states(GST_BIN_CAST(m_bin.get()));
+-    gst_element_sync_state_with_parent(m_bin.get());
+-    dumpBinToDotFile(m_bin, "outgoing-media-new-codec-prefs"_s);
+-    m_isStopped = false;
++    return true;
+ }
+ 
+ void RealtimeOutgoingMediaSourceGStreamer::replaceTrack(const RefPtr<MediaStreamTrack>& newTrack)
+@@ -406,32 +522,6 @@
      RELEASE_ASSERT(activePad);
      g_object_set(m_inputSelector.get(), "active-pad", activePad.get(), nullptr);
  
@@ -2608,7 +2858,7 @@
      if (!newTrack) {
          m_isStopped = true;
          m_track = nullptr;
-@@ -479,19 +518,38 @@
+@@ -479,19 +569,38 @@
  
      for (const auto& encoding : encodings) {
          GUniquePtr<GstStructure> encodingParameters(gst_structure_copy(encoding));
@@ -2652,7 +2902,7 @@
  RefPtr<GStreamerRTPPacketizer> RealtimeOutgoingMediaSourceGStreamer::getPacketizerForRid(const String& rid)
  {
      for (auto& packetizer : m_packetizers) {
-@@ -537,8 +595,15 @@
+@@ -537,8 +646,15 @@
  
      GRefPtr rtpCaps = adoptGRef(gst_caps_new_empty());
      unsigned totalCodecs = gst_caps_get_size(codecPreferences.get());
@@ -2669,7 +2919,7 @@
  
          if (m_parameters) {
              auto encodings = gstStructureGetList<const GstStructure*>(m_parameters.get(), "encodings"_s);
-@@ -556,6 +621,7 @@
+@@ -556,6 +672,7 @@
              bool codecIsValid = false;
              for (const auto& encoding : encodings) {
                  GUniquePtr<GstStructure> encodingParameters(gst_structure_copy(encoding));
@@ -2690,7 +2940,7 @@
      void setMediaStreamID(const String& mediaStreamId) { m_mediaStreamId = mediaStreamId; }
      const String& mediaStreamID() const LIFETIME_BOUND { return m_mediaStreamId; }
      const GRefPtr<GstCaps>& allowedCaps() const;
-@@ -64,6 +68,10 @@
+@@ -64,8 +68,17 @@
      virtual void setInitialParameters(GUniquePtr<GstStructure>&&);
      void setParameters(GUniquePtr<GstStructure>&&);
  
@@ -2700,8 +2950,23 @@
 +
      void configure(GRefPtr<GstCaps>&&);
  
++    // An offer lists every codec, the answer tells which ones the other side takes. The source doesn't send anything until
++    // startWithNegotiatedCodecs() is called with these, in order of preference.
++    void waitForAnswer();
++    void startWithNegotiatedCodecs(GRefPtr<GstCaps>&&);
++
      [[nodiscard]] GUniquePtr<GstStructure> stats();
-@@ -119,6 +127,8 @@
+ 
+     [[nodiscard]] GUniquePtr<GstStructure> mediaCaptureStats();
+@@ -106,6 +119,7 @@
+     bool m_enabled { true };
+     bool m_muted { false };
+     bool m_isStopped { true };
++    bool m_isWaitingForAnswer { false };
+     RefPtr<MediaStreamTrackPrivate> m_track;
+     GRefPtr<GstElement> m_bin;
+     GRefPtr<GstElement> m_inputSelector;
+@@ -119,6 +133,8 @@
      GRefPtr<GstWebRTCRTPSender> m_sender;
      GRefPtr<GstPad> m_webrtcSinkPad;
      RefPtr<UniqueSSRCGenerator> m_ssrcGenerator;
@@ -2710,7 +2975,15 @@
      GUniquePtr<GstStructure> m_parameters;
      RTPHeaderExtensionMapping m_rtpHeaderExtensionMapping;
      Vector<RefPtr<GStreamerRTPPacketizer>> m_packetizers;
-@@ -154,8 +164,8 @@
+@@ -133,6 +149,7 @@
+ 
+     virtual RTCRtpCapabilities rtpCapabilities() const = 0;
+     void codecPreferencesChanged();
++    bool replacePacketizers(GRefPtr<GstCaps>&&);
+ 
+     // MediaStreamTrackPrivateObserver API
+     void trackMutedChanged(MediaStreamTrackPrivate&) override { sourceMutedChanged(); }
+@@ -154,8 +171,8 @@
      void stopUpdatingStats();
  
      RefPtr<GStreamerRTPPacketizer> getPacketizerForRid(const String&);

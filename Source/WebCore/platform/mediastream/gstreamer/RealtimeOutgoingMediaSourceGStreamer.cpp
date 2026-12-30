@@ -233,7 +233,8 @@ void RealtimeOutgoingMediaSourceGStreamer::stopOutgoingSource(StoppedCallback&& 
 {
     GST_DEBUG_OBJECT(m_bin.get(), "Stopping outgoing source %" GST_PTR_FORMAT, m_outgoingSource.get());
 
-    if (!m_outgoingSource && !m_fallbackSource) {
+    // Nothing flows yet while waiting for the answer, so the end of the stream wouldn't arrive.
+    if (m_isWaitingForAnswer || (!m_outgoingSource && !m_fallbackSource)) {
         callback();
         return;
     }
@@ -400,6 +401,57 @@ void RealtimeOutgoingMediaSourceGStreamer::codecPreferencesChanged()
     g_object_get(m_transceiver.get(), "codec-preferences", &codecPreferences.outPtr(), nullptr);
     GST_DEBUG_OBJECT(m_bin.get(), "Codec preferences changed on transceiver %" GST_PTR_FORMAT " to: %" GST_PTR_FORMAT, m_transceiver.get(), codecPreferences.get());
 
+    if (!replacePacketizers(WTF::move(codecPreferences)) || m_isWaitingForAnswer)
+        return;
+
+    gst_bin_sync_children_states(GST_BIN_CAST(m_bin.get()));
+    gst_element_sync_state_with_parent(m_bin.get());
+    dumpBinToDotFile(m_bin, "outgoing-media-new-codec-prefs"_s);
+    m_isStopped = false;
+}
+
+void RealtimeOutgoingMediaSourceGStreamer::waitForAnswer()
+{
+    GST_DEBUG_OBJECT(m_bin.get(), "Waiting for the answer to start");
+    m_isWaitingForAnswer = true;
+    gst_element_set_locked_state(m_bin.get(), TRUE);
+}
+
+void RealtimeOutgoingMediaSourceGStreamer::startWithNegotiatedCodecs(GRefPtr<GstCaps>&& codecs)
+{
+    if (!m_isWaitingForAnswer || !m_bin || !m_webrtcSinkPad)
+        return;
+
+    GST_DEBUG_OBJECT(m_bin.get(), "Negotiated codecs: %" GST_PTR_FORMAT, codecs.get());
+    if (codecs && !gst_caps_is_empty(codecs.get())) {
+        // The first codec is the one the other side prefers. It can be there several times, with different profiles: keep the
+        // current one if it's among them.
+        auto currentPayloadType = m_packetizers.isEmpty() ? std::nullopt : m_packetizers.first()->payloadType();
+        auto preferredName = gstStructureGetString(gst_caps_get_structure(codecs.get(), 0), "encoding-name"_s);
+        bool isCurrent = false;
+        for (unsigned i = 0; currentPayloadType && !isCurrent && i < gst_caps_get_size(codecs.get()); i++) {
+            const auto* structure = gst_caps_get_structure(codecs.get(), i);
+            isCurrent = gstStructureGet<int>(structure, "payload"_s) == currentPayloadType && gstStructureGetString(structure, "encoding-name"_s) == preferredName;
+        }
+        if (!isCurrent && replacePacketizers(WTF::move(codecs))) {
+            // The next offers have to list the codec in use.
+            auto caps = rtpCaps();
+            g_signal_handlers_block_matched(m_transceiver.get(), G_SIGNAL_MATCH_DATA, 0, 0, nullptr, nullptr, this);
+            g_object_set(m_transceiver.get(), "codec-preferences", caps.get(), nullptr);
+            g_signal_handlers_unblock_matched(m_transceiver.get(), G_SIGNAL_MATCH_DATA, 0, 0, nullptr, nullptr, this);
+        }
+    } else
+        GST_WARNING_OBJECT(m_bin.get(), "The answer has none of the codecs offered");
+
+    m_isWaitingForAnswer = false;
+    gst_element_set_locked_state(m_bin.get(), FALSE);
+    link();
+    start();
+}
+
+// Only for sources that are not running.
+bool RealtimeOutgoingMediaSourceGStreamer::replacePacketizers(GRefPtr<GstCaps>&& codecPreferences)
+{
     HashMap<int, unsigned> payloaderStates;
     while (!m_packetizers.isEmpty()) {
         RefPtr packetizer = m_packetizers.takeLast();
@@ -424,10 +476,13 @@ void RealtimeOutgoingMediaSourceGStreamer::codecPreferencesChanged()
 
     if (!configurePacketizers(WTF::move(codecPreferences))) {
         GST_ERROR_OBJECT(m_bin.get(), "Unable to link encoder to webrtcbin");
-        return;
+        return false;
     }
 
     for (auto& packetizer : m_packetizers) {
+        if (!m_mid.isEmpty())
+            packetizer->ensureMidExtension(m_mid);
+
         auto payloadType = packetizer->payloadType();
         if (!payloadType)
             continue;
@@ -435,11 +490,7 @@ void RealtimeOutgoingMediaSourceGStreamer::codecPreferencesChanged()
             continue;
         packetizer->setSequenceNumberOffset(payloaderStates.get(*payloadType));
     }
-
-    gst_bin_sync_children_states(GST_BIN_CAST(m_bin.get()));
-    gst_element_sync_state_with_parent(m_bin.get());
-    dumpBinToDotFile(m_bin, "outgoing-media-new-codec-prefs"_s);
-    m_isStopped = false;
+    return true;
 }
 
 void RealtimeOutgoingMediaSourceGStreamer::replaceTrack(const RefPtr<MediaStreamTrack>& newTrack)

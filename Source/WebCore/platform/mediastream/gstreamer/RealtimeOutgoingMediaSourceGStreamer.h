@@ -74,6 +74,11 @@ public:
 
     void configure(GRefPtr<GstCaps>&&);
 
+    // An offer lists every codec, the answer tells which ones the other side takes. The source doesn't send anything until
+    // startWithNegotiatedCodecs() is called with these, in order of preference.
+    void waitForAnswer();
+    void startWithNegotiatedCodecs(GRefPtr<GstCaps>&&);
+
     [[nodiscard]] GUniquePtr<GstStructure> stats();
 
     [[nodiscard]] GUniquePtr<GstStructure> mediaCaptureStats();
@@ -114,6 +119,7 @@ protected:
     bool m_enabled { true };
     bool m_muted { false };
     bool m_isStopped { true };
+    bool m_isWaitingForAnswer { false };
     RefPtr<MediaStreamTrackPrivate> m_track;
     GRefPtr<GstElement> m_bin;
     GRefPtr<GstElement> m_inputSelector;
@@ -143,6 +149,7 @@ private:
 
     virtual RTCRtpCapabilities rtpCapabilities() const = 0;
     void codecPreferencesChanged();
+    bool replacePacketizers(GRefPtr<GstCaps>&&);
 
     // MediaStreamTrackPrivateObserver API
     void trackMutedChanged(MediaStreamTrackPrivate&) override { sourceMutedChanged(); }

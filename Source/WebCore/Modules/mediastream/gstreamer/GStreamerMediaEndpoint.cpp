@@ -374,6 +374,7 @@ void GStreamerMediaEndpoint::teardownPipeline()
         peerConnectionBackend->tearDown();
     gst_element_set_state(m_pipeline.get(), GST_STATE_NULL);
 
+    m_offeredSources.clear();
     m_trackProcessors.clear();
     m_unannouncedPads.clear();
     m_incomingDataChannels.clear();
@@ -864,7 +865,7 @@ static void setMsidInCaps(GRefPtr<GstCaps>& caps, const RealtimeOutgoingMediaSou
     }
 }
 
-void GStreamerMediaEndpoint::linkOutgoingSources(GstSDPMessage* sdpMessage, DescriptionType descriptionType)
+void GStreamerMediaEndpoint::linkOutgoingSources(GstSDPMessage* sdpMessage, DescriptionType descriptionType, RTCSdpType sdpType)
 {
     unsigned totalMedias = gst_sdp_message_medias_len(sdpMessage);
 #ifndef GST_DISABLE_GST_DEBUG
@@ -912,6 +913,7 @@ void GStreamerMediaEndpoint::linkOutgoingSources(GstSDPMessage* sdpMessage, Desc
             auto allowedCaps = capsFromSDPMedia(media);
             if (isRemote)
                 setMsidInCaps(allowedCaps, *source);
+            GRefPtr codecs = allowedCaps;
             source->configure(WTF::move(allowedCaps));
             if (!source->pad()) {
                 auto rtpCaps = source->rtpCaps();
@@ -925,6 +927,12 @@ void GStreamerMediaEndpoint::linkOutgoingSources(GstSDPMessage* sdpMessage, Desc
                 return true;
             }
 
+            if (!isRemote && sdpType == RTCSdpType::Offer) {
+                source->waitForAnswer();
+                m_offeredSources.append({ source, i, String::fromUTF8(gst_sdp_media_get_attribute_val(media, "mid")), WTF::move(codecs) });
+                return true;
+            }
+
             source->link();
             callOnMainThreadAndWait([&] {
                 source->start();
@@ -932,6 +940,49 @@ void GStreamerMediaEndpoint::linkOutgoingSources(GstSDPMessage* sdpMessage, Desc
             return true;
         });
     }
+}
+
+// The codecs of our offer the answer has too, in the order of the answer.
+static GRefPtr<GstCaps> negotiatedCodecs(const GRefPtr<GstCaps>& offeredCodecs, const GstSDPMedia* answer)
+{
+    GRefPtr codecs = adoptGRef(gst_caps_new_empty());
+    for (unsigned i = 0; i < gst_sdp_media_formats_len(answer); i++) {
+        auto format = parseInteger<int>(StringView::fromLatin1(gst_sdp_media_get_format(answer, i)));
+        if (!format)
+            continue;
+        for (unsigned ii = 0; ii < gst_caps_get_size(offeredCodecs.get()); ii++) {
+            const auto* structure = gst_caps_get_structure(offeredCodecs.get(), ii);
+            if (gstStructureGet<int>(structure, "payload"_s) != format)
+                continue;
+            auto name = gstStructureGetString(structure, "encoding-name"_s);
+            if (name != "RTX"_s && name != "RED"_s && name != "ULPFEC"_s)
+                gst_caps_append_structure(codecs.get(), gst_structure_copy(structure));
+            break;
+        }
+    }
+    return codecs;
+}
+
+void GStreamerMediaEndpoint::startOfferedSources(const GstSDPMessage* answer)
+{
+    m_offeredSources.removeAllMatching([&](auto& offered) -> bool {
+        const GstSDPMedia* media = nullptr;
+        for (unsigned i = 0; i < gst_sdp_message_medias_len(answer) && !media; i++) {
+            const auto* candidate = gst_sdp_message_get_media(answer, i);
+            const auto* mid = gst_sdp_media_get_attribute_val(candidate, "mid");
+            if (mid && !offered.mid.isEmpty() ? String::fromUTF8(mid) == offered.mid : i == offered.mLineIndex)
+                media = candidate;
+        }
+
+        // Those rejected keep waiting, another answer could accept them.
+        if (!media || !gst_sdp_media_get_port(media))
+            return false;
+
+        callOnMainThreadAndWait([&] {
+            offered.source->startWithNegotiatedCodecs(negotiatedCodecs(offered.codecs, media));
+        });
+        return true;
+    });
 }
 
 void GStreamerMediaEndpoint::doSetLocalDescription(const RTCSessionDescription* description)
@@ -1028,7 +1079,9 @@ void GStreamerMediaEndpoint::doSetLocalDescription(const RTCSessionDescription* 
         }
 
         // Make sure each outgoing media source is configured using the proposed codec and linked to webrtcbin.
-        linkOutgoingSources(sdpMessage.get(), DescriptionType::Local);
+        linkOutgoingSources(sdpMessage.get(), DescriptionType::Local, initialDescription->type());
+        if (initialDescription->type() == RTCSdpType::Answer)
+            startOfferedSources(sdpMessage.get());
 
         for (unsigned i = 0; i < gst_sdp_message_medias_len(sdpMessage.get()); i++) {
             const auto* media = gst_sdp_message_get_media(sdpMessage.get(), i);
@@ -1201,7 +1254,9 @@ void GStreamerMediaEndpoint::doSetRemoteDescription(const RTCSessionDescription&
 #endif
 
         // Make sure each outgoing media source is configured using the proposed codec and linked to webrtcbin.
-        linkOutgoingSources(sdpMessage.get(), DescriptionType::Remote);
+        linkOutgoingSources(sdpMessage.get(), DescriptionType::Remote, description.type());
+        if (description.type() == RTCSdpType::Answer || description.type() == RTCSdpType::Pranswer)
+            startOfferedSources(sdpMessage.get());
     }
 
     setDescription(&description, DescriptionType::Remote, [protectedThis = Ref(*this), this, initialSDP = WTF::move(initialSDP), localDescriptionSdp = WTF::move(localDescriptionSdp), localDescriptionSdpType = WTF::move(localDescriptionSdpType)](const GstSDPMessage& message) {
@@ -1609,6 +1664,9 @@ ExceptionOr<Ref<GStreamerRtpSenderBackend>> GStreamerMediaEndpoint::addTrack(Med
 void GStreamerMediaEndpoint::removeTrack(GStreamerRtpSenderBackend& sender)
 {
     GST_DEBUG_OBJECT(m_pipeline.get(), "Removing track");
+    m_offeredSources.removeAllMatching([&](auto& offered) {
+        return offered.source->sender().get() == sender.rtcSender();
+    });
     sender.stopSource();
     onNegotiationNeeded();
 }

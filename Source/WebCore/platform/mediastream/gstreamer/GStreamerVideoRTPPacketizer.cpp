@@ -85,6 +85,10 @@ RefPtr<GStreamerVideoRTPPacketizer> GStreamerVideoRTPPacketizer::create(RefPtr<U
         gst_util_set_object_arg(G_OBJECT(payloader.get()), "aggregate-mode", "zero-latency");
         g_object_set(payloader.get(), "config-interval", -1, nullptr);
 
+        // The encoders only make the constrained variant, which any decoder of the baseline profile can play.
+        if (gstStructureGetString(codecParameters.get(), "profile"_s) == "baseline"_s)
+            gst_structure_set(codecParameters.get(), "profile", G_TYPE_STRING, "constrained-baseline", nullptr);
+
         auto profileLevelID = gstStructureGetString(codecParameters.get(), "profile-level-id"_s);
         if (!profileLevelID.isEmpty()) {
             codec = makeString("avc1."_s, profileLevelID);

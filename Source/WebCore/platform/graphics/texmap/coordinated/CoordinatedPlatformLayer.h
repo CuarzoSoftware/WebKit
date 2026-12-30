@@ -346,6 +346,7 @@ private:
     int m_repaintCount WTF_GUARDED_BY_LOCK(m_lock) { -1 };
 #if ENABLE(DAMAGE_TRACKING)
     std::optional<Damage> m_damage WTF_GUARDED_BY_LOCK(m_lock);
+    std::optional<Damage> m_contentsBufferDamage WTF_GUARDED_BY_LOCK(m_lock); // Committed with the buffer, which doesn't wait for a rendering update.
 #endif
 #if ENABLE(SCROLLING_THREAD)
     Markable<ScrollingNodeID> m_scrollingNodeID WTF_GUARDED_BY_LOCK(m_lock);

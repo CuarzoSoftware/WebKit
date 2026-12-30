@@ -1,0 +1,84 @@
+--- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedPlatformLayer.cpp
++++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedPlatformLayer.cpp
+@@ -497,10 +497,14 @@ void CoordinatedPlatformLayer::setContentsBuffer(std::unique_ptr<CoordinatedPlat
+     m_contentsBuffer.pending = WTF::move(buffer);
+     m_pendingChanges.add(Change::ContentsBuffer);
+ #if ENABLE(DAMAGE_TRACKING)
+-    if (dirtyRegion)
+-        addDamage(WTF::move(*dirtyRegion));
+-    else
+-        damageWholeLayer();
++    if (!dirtyRegion && m_damagePropagationEnabled && !m_size.isEmpty())
++        dirtyRegion = Damage { m_size, Damage::Mode::Full };
++    if (dirtyRegion) {
++        if (!m_contentsBufferDamage)
++            m_contentsBufferDamage = WTF::move(*dirtyRegion);
++        else
++            m_contentsBufferDamage->add(*dirtyRegion);
++    }
+ #else
+     UNUSED_PARAM(dirtyRegion);
+ #endif
+@@ -1175,6 +1179,8 @@ void CoordinatedPlatformLayer::flushCompositingStateOnTarget(const OptionSet<Com
+         }
+ 
+ #if ENABLE(DAMAGE_TRACKING)
++        if (auto damage = std::exchange(m_contentsBufferDamage, std::nullopt))
++            addDamage(WTF::move(*damage));
+         if (m_pendingChanges.contains(Change::Damage)) {
+             ASSERT(m_damage.has_value());
+             layer.setDamage(*std::exchange(m_damage, std::nullopt));
+@@ -1263,6 +1269,14 @@ void CoordinatedPlatformLayer::flushCompositingStateOnTarget(const OptionSet<Com
+ void CoordinatedPlatformLayer::flushCompositingStateOnSkiaTarget(const OptionSet<CompositionReason>& reasons, SkiaCompositingLayer& layer)
+ {
+     assertIsHeld(m_lock);
++#if ENABLE(DAMAGE_TRACKING)
++    // These are committed below without a rendering update too, and their damage is still needed by the rest of the changes.
++    if (reasons.contains(CompositionReason::AsyncScrolling) && !reasons.contains(CompositionReason::RenderingUpdate)
++        && m_pendingChanges.containsAny({ Change::ContentsRect, Change::ContentsClippingRect, Change::ContentsImage })
++        && m_damagePropagationEnabled && !m_size.isEmpty())
++        layer.addDamage(Damage { m_size, Damage::Mode::Full });
++#endif
++
+     if (reasons.containsAny({ CompositionReason::RenderingUpdate, CompositionReason::AsyncScrolling })) {
+         if (m_pendingChanges.contains(Change::ContentsRect)) {
+             layer.setContentsRect(m_contentsRect);
+@@ -1432,15 +1446,22 @@ void CoordinatedPlatformLayer::flushCompositingStateOnSkiaTarget(const OptionSet
+             layer.updateBackingStore(m_backingStoreProxy->takePendingUpdate(), m_contentsScale);
+     }
+ 
+-    if (reasons.containsAny({ CompositionReason::RenderingUpdate, CompositionReason::VideoFrame, CompositionReason::AsyncScrolling })) {
+ #if ENABLE(DAMAGE_TRACKING)
+-        if (m_pendingChanges.contains(Change::Damage)) {
+-            ASSERT(m_damage.has_value());
+-            layer.addDamage(*std::exchange(m_damage, std::nullopt));
+-            m_pendingChanges.remove(Change::Damage);
+-        }
++    // Only with the changes it belongs to: a frame of a video or of the scroll, made while the tiles are being painted,
++    // would use the damage up before they are committed, and nothing would repaint them once they are.
++    if (reasons.contains(CompositionReason::RenderingUpdate) && m_pendingChanges.contains(Change::Damage)) {
++        ASSERT(m_damage.has_value());
++        layer.addDamage(*std::exchange(m_damage, std::nullopt));
++        m_pendingChanges.remove(Change::Damage);
++    }
+ #endif
++
++    if (reasons.containsAny({ CompositionReason::RenderingUpdate, CompositionReason::VideoFrame, CompositionReason::AsyncScrolling })) {
+         if (m_pendingChanges.contains(Change::ContentsBuffer)) {
++#if ENABLE(DAMAGE_TRACKING)
++            if (auto damage = std::exchange(m_contentsBufferDamage, std::nullopt))
++                layer.addDamage(WTF::move(*damage));
++#endif
+             m_contentsBuffer.hasCommitted = !!m_contentsBuffer.pending;
+             layer.setContentsBuffer(WTF::move(m_contentsBuffer.pending));
+             m_pendingChanges.remove(Change::ContentsBuffer);
+--- a/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedPlatformLayer.h
++++ b/Source/WebCore/platform/graphics/texmap/coordinated/CoordinatedPlatformLayer.h
+@@ -346,6 +346,7 @@ private:
+     int m_repaintCount WTF_GUARDED_BY_LOCK(m_lock) { -1 };
+ #if ENABLE(DAMAGE_TRACKING)
+     std::optional<Damage> m_damage WTF_GUARDED_BY_LOCK(m_lock);
++    std::optional<Damage> m_contentsBufferDamage WTF_GUARDED_BY_LOCK(m_lock); // Committed with the buffer, which doesn't wait for a rendering update.
+ #endif
+ #if ENABLE(SCROLLING_THREAD)
+     Markable<ScrollingNodeID> m_scrollingNodeID WTF_GUARDED_BY_LOCK(m_lock);

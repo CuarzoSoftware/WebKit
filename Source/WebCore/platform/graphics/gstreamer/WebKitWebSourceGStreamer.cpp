@@ -28,6 +28,7 @@
 #include "HTTPHeaderNames.h"
 #include "LegacySchemeRegistry.h"
 #include "MediaPlayerPrivateGStreamer.h"
+#include "ParsedContentRange.h"
 #include "PlatformMediaResourceLoader.h"
 #include "PolicyChecker.h"
 #include "ResourceError.h"
@@ -101,6 +102,8 @@ struct WebKitWebSrcPrivate {
         uint64_t totalDownloadedBytes { 0 };
         bool doesHaveEOS { false }; // Set both when we reach stopPosition and on errors (including on responseReceived).
         bool isDownloadSuspended { false }; // Set to true from the network handler when the high water level is reached.
+        bool isResponsePartial { false }; // It's a 206 which says the size of the whole resource.
+        bool needsNextRange { false }; // The response finished before the resource: the server sends it in pieces.
 
         // Obtained by means of GstContext queries before making the first HTTP request, unless it
         // was explicitely set using webKitWebSrcSetResourceLoader() by the playbin source-setup
@@ -277,6 +280,8 @@ static void webkitWebSrcReset([[maybe_unused]] WebKitWebSrc* src, DataMutexLocke
     // Reset request state. Any previous request has been cancelled at this point.
     members->wasResponseReceived = false;
     members->doesHaveEOS = false;
+    members->isResponsePartial = false;
+    members->needsNextRange = false;
     members->downloadStartTime = WallTime::nan();
     members->totalDownloadedBytes = 0; // Resetted for each request, used to estimate download speed.
     members->pendingHttpHeadersMessage = nullptr;
@@ -388,8 +393,27 @@ static void webKitWebSrcSetContext(GstElement* element, GstContext* context)
     GST_ELEMENT_CLASS(webkit_web_src_parent_class)->set_context(element, context);
 }
 
+// Servers (and service workers) may answer with less than what was requested: the rest has to be requested when it's needed.
+static void requestNextRangeIfNeeded(WebKitWebSrc* src, DataMutexLocker<WebKitWebSrcPrivate::StreamingMembers>& members)
+{
+    if (!members->needsNextRange)
+        return;
+
+    size_t queueSize = gst_adapter_available(members->adapter.get());
+    if (queueSize && *members->size > SMALL_MEDIA_RESOURCE_MAX_SIZE && queueSize >= *members->size * HIGH_QUEUE_FACTOR_THRESHOLD * LOW_QUEUE_FACTOR_THRESHOLD)
+        return;
+
+    GST_DEBUG_OBJECT(src, "R%u: the response ended at %" G_GUINT64_FORMAT " of %" G_GUINT64_FORMAT ", requesting more", members->requestNumber, members->readPosition, *members->size);
+    members->needsNextRange = false;
+    members->requestNumber++;
+    members->requestedPosition = members->readPosition;
+    webKitWebSrcMakeRequest(src, members);
+}
+
 static void restartLoaderIfNeeded(WebKitWebSrc* src, DataMutexLocker<WebKitWebSrcPrivate::StreamingMembers>& members)
 {
+    requestNextRangeIfNeeded(src, members);
+
     if (!members->isDownloadSuspended) {
         GST_TRACE_OBJECT(src, "download already active");
         return;
@@ -542,9 +566,12 @@ static GstFlowReturn webKitWebSrcCreate(GstPushSrc* pushSrc, GstBuffer** buffer)
     GST_TRACE_OBJECT(src, "available bytes %" G_GSIZE_FORMAT ", block size %u", queueSize, size);
     if (!queueSize) {
         GST_TRACE_OBJECT(src, "let's wait for data or EOS");
-        members->responseCondition.wait(members.mutex(), [&] {
-            return members->isFlushing || gst_adapter_available(members->adapter.get()) || members->doesHaveEOS;
-        });
+        do {
+            requestNextRangeIfNeeded(src, members);
+            members->responseCondition.wait(members.mutex(), [&] {
+                return members->isFlushing || gst_adapter_available(members->adapter.get()) || members->doesHaveEOS || members->needsNextRange;
+            });
+        } while (!members->isFlushing && !gst_adapter_available(members->adapter.get()) && !members->doesHaveEOS);
         if (members->isFlushing)
             return GST_FLOW_FLUSHING;
 
@@ -1068,6 +1095,17 @@ void CachedResourceStreamingClient::responseReceived(PlatformMediaResource&, con
     if (length > 0 && members->requestedPosition && response.httpStatusCode() == httpStatus206PartialContent)
         length += members->requestedPosition;
 
+    // The length is the one of this piece, which may end before the resource does.
+    members->isResponsePartial = false;
+    if (response.httpStatusCode() == httpStatus206PartialContent) {
+        auto& range = response.contentRange();
+        if (range.isValid() && range.instanceLength() != ParsedContentRange::unknownLength && range.instanceLength() > 0
+            && static_cast<uint64_t>(range.firstBytePosition()) == members->requestedPosition) {
+            length = range.instanceLength();
+            members->isResponsePartial = true;
+        }
+    }
+
     GUniquePtr<GstStructure> httpHeaders(gst_structure_new_empty("http-headers"));
 
     gst_structure_set(httpHeaders.get(), "uri", G_TYPE_STRING, priv->originalURI.data(),
@@ -1282,6 +1320,14 @@ void CachedResourceStreamingClient::loadFinished(PlatformMediaResource&, const N
         return;
 
     GST_LOG_OBJECT(src.get(), "R%u: Load finished. Read position: %" G_GUINT64_FORMAT, m_requestNumber, members->readPosition);
+
+    // Without new data the server has no more to send, whatever it said.
+    if (members->isResponsePartial && !members->isDownloadSuspended && members->size && members->readPosition > members->requestedPosition
+        && members->readPosition < std::min(*members->size, members->stopPosition)) {
+        members->needsNextRange = true;
+        members->responseCondition.notifyOne();
+        return;
+    }
 
     members->doesHaveEOS = true;
     recalculateLengthAndSeekableIfNeeded(members);

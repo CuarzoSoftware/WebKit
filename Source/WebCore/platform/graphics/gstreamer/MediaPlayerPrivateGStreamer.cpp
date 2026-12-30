@@ -2822,15 +2822,11 @@ void MediaPlayerPrivateGStreamer::configureElement(GstElement* element)
         configureUriDecodebin2(element);
 
     // In case of playbin3 with <video ... preload="auto">, instantiate downloadbuffer element,
-    // otherwise the playbin3 would instantiate a queue element instead. When playing blob URIs,
-    // configure urisourcebin to setup a ring buffer so that downstream demuxers operate in pull
-    // mode. Some demuxers (matroskademux) don't work as well in push mode.
-    if (startsWith(name.span(), "urisourcebin"_s) && !m_isLegacyPlaybin && m_preload == MediaPlayer::Preload::Auto) {
-        if (isBlob)
-            g_object_set(element, "ring-buffer-max-size", static_cast<guint64>(2 * MB), nullptr);
-        else if (!isMediaSource() && !isMediaStreamPlayer())
-            g_object_set(element, "download", TRUE, nullptr);
-    }
+    // otherwise the playbin3 would instantiate a queue element instead. Downstream demuxers then
+    // operate in pull mode, some (matroskademux) don't work as well in push mode. Also for blobs: with
+    // a ring buffer instead, queue2 gives wrong data after seeking in those bigger than the buffer.
+    if (startsWith(name.span(), "urisourcebin"_s) && !m_isLegacyPlaybin && m_preload == MediaPlayer::Preload::Auto && !isMediaSource() && !isMediaStreamPlayer())
+        g_object_set(element, "download", TRUE, nullptr);
 
     // Collect processing time metrics for video decoders and converters.
     if ((classifiers.contains("Converter"_s) || classifiers.contains("Decoder"_s)) && classifiers.contains("Video"_s) && !classifiers.contains("Parser"_s) && !classifiers.contains("Sink"_s))

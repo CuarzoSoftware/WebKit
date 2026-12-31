@@ -585,7 +585,8 @@ static gboolean webkitGstWebRTCIceAgentSetLocalCredentials(GstWebRTCICE*, GstWeb
 
 static gboolean webkitGstWebRTCIceAgentSetRemoteCredentials(GstWebRTCICE*, GstWebRTCICEStream* stream, const gchar* ufrag, const gchar* pwd)
 {
-    webkitGstWebRTCIceStreamSetRemoteCredentials(WEBKIT_GST_WEBRTC_ICE_STREAM(stream), String::fromLatin1(ufrag), String::fromLatin1(pwd));
+    // See encodeInvalidIceCredentials()
+    webkitGstWebRTCIceStreamSetRemoteCredentials(WEBKIT_GST_WEBRTC_ICE_STREAM(stream), decodeIceCredential(String::fromLatin1(ufrag)), decodeIceCredential(String::fromLatin1(pwd)));
     return TRUE;
 }
 

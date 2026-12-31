@@ -1268,6 +1268,83 @@ bool validateRTPHeaderExtensions(const GstSDPMessage* previousSDP, const GstSDPM
     return true;
 }
 
+// Only has characters allowed in the credentials, and is as long as the shortest password allowed (22)
+static constexpr auto encodedIceCredentialPrefix = "WebKitEncodedIceValue/"_s;
+
+static bool isValidIceCredential(const String& value, unsigned minimumLength)
+{
+    // https://datatracker.ietf.org/doc/html/rfc8839#section-5.4
+    return value.length() >= minimumLength && value.length() <= 256 && value.containsOnly<[](char16_t character) {
+        return isASCIIAlphanumeric(character) || character == '+' || character == '/';
+    }>();
+}
+
+static String encodeIceCredential(const String& value, unsigned minimumLength)
+{
+    // Those that look like an encoded one are encoded too, so that decoding always gives the original
+    if (value.isEmpty() || (isValidIceCredential(value, minimumLength) && !value.startsWith(encodedIceCredentialPrefix)))
+        return value;
+
+    return makeString(encodedIceCredentialPrefix, base64EncodeToString(std::as_bytes(value.utf8().span()), { Base64EncodeOption::OmitPadding }));
+}
+
+String decodeIceCredential(const String& value)
+{
+    if (!value.startsWith(encodedIceCredentialPrefix))
+        return value;
+
+    auto decoded = base64Decode(StringView { value }.substring(encodedIceCredentialPrefix.length()));
+    return decoded ? String::fromUTF8(decoded->span()) : value;
+}
+
+// Calls the function with each ICE credential of the message and the minimum length it must have, and replaces it with the
+// result.
+static void replaceIceCredentials(GstSDPMessage& message, NOESCAPE const Function<String(const String&, unsigned)>& function)
+{
+    auto replace = [&](const GstSDPAttribute* attribute, NOESCAPE const Function<void(GstSDPAttribute*)>& apply) {
+        auto key = CStringView::unsafeFromUTF8(attribute->key);
+        bool isPassword = key == "ice-pwd"_s;
+        if (!isPassword && key != "ice-ufrag"_s)
+            return;
+
+        auto value = String::fromUTF8(attribute->value);
+        auto newValue = function(value, isPassword ? 22 : 4);
+        if (newValue == value)
+            return;
+
+        GstSDPAttribute newAttribute;
+        gst_sdp_attribute_set(&newAttribute, attribute->key, newValue.utf8().data());
+        apply(&newAttribute);
+    };
+
+    for (unsigned i = 0; i < gst_sdp_message_attributes_len(&message); i++) {
+        replace(gst_sdp_message_get_attribute(&message, i), [&](GstSDPAttribute* attribute) {
+            gst_sdp_message_replace_attribute(&message, i, attribute);
+        });
+    }
+
+    for (unsigned mediaIndex = 0; mediaIndex < gst_sdp_message_medias_len(&message); mediaIndex++) {
+        auto* media = const_cast<GstSDPMedia*>(gst_sdp_message_get_media(&message, mediaIndex));
+        for (unsigned i = 0; i < gst_sdp_media_attributes_len(media); i++) {
+            replace(gst_sdp_media_get_attribute(media, i), [&](GstSDPAttribute* attribute) {
+                gst_sdp_media_replace_attribute(media, i, attribute);
+            });
+        }
+    }
+}
+
+void encodeInvalidIceCredentials(GstSDPMessage& message)
+{
+    replaceIceCredentials(message, encodeIceCredential);
+}
+
+void decodeIceCredentials(GstSDPMessage& message)
+{
+    replaceIceCredentials(message, [](const String& value, unsigned) {
+        return decodeIceCredential(value);
+    });
+}
+
 #undef GST_CAT_DEFAULT
 
 } // namespace WebCore

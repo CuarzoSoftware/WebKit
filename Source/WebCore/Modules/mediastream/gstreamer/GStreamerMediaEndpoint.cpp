@@ -532,6 +532,8 @@ static std::optional<std::pair<RTCSdpType, String>> fetchDescription(GstElement*
         }
     }
 
+    decodeIceCredentials(*description->sdp);
+
     auto sdpString = GMallocString::unsafeAdoptFromUTF8(gst_sdp_message_as_text(description->sdp));
     return { { fromSessionDescriptionType(*description.get()), sdpString.span() } };
 }
@@ -1420,6 +1422,13 @@ void GStreamerMediaEndpoint::setDescription(const RTCSessionDescription* descrip
                 if (sdpType == RTCSdpType::Offer)
                     enableBundleOnlyMedias(*message.get());
                 completeRejectedMedias(*message.get());
+#if USE(LIBRICE)
+                // Only our agent decodes them
+                GRefPtr<GstWebRTCICE> iceAgent;
+                g_object_get(m_webrtcBin.get(), "ice-agent", &iceAgent.outPtr(), nullptr);
+                if (WEBKIT_IS_GST_WEBRTC_ICE_BACKEND(iceAgent.get()))
+                    encodeInvalidIceCredentials(*message.get());
+#endif
                 GUniqueOutPtr<GstWebRTCSessionDescription> currentDescription;
 
                 g_object_get(m_webrtcBin.get(), "current-remote-description", &currentDescription.outPtr(), nullptr);

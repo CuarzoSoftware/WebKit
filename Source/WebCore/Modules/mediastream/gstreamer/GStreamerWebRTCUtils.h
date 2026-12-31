@@ -435,6 +435,13 @@ bool sdpMediaHasRTPHeaderExtension(const GstSDPMedia*, const String&);
 
 bool validateRTPHeaderExtensions(const GstSDPMessage* previousSDP, const GstSDPMessage* newSDP);
 
+// webrtcbin (since GStreamer 1.28) refuses the descriptions whose ICE credentials don't follow the RFC, though some
+// servers send them, such as the ones of Google Meet. It gets them encoded, and only our ICE agent and the page see the
+// original ones.
+void encodeInvalidIceCredentials(GstSDPMessage&);
+void decodeIceCredentials(GstSDPMessage&);
+String decodeIceCredential(const String&);
+
 } // namespace WebCore
 
 #endif // ENABLE(WEB_RTC) && USE(GSTREAMER_WEBRTC)

@@ -173,6 +173,11 @@ void WEBPImageDecoder::decodeFrame(size_t frameIndex, WebPDemuxer* demuxer)
     if (!webpFrameAtIndex(demuxer, frameIndex, &webpFrame))
         return;
 
+    // The alpha chunk comes before the one with the frame's size, which is 0x0 until that one arrives. The buffer
+    // is only initialized once, so with that size nothing would be copied to it when the rest is decoded.
+    if (webpFrame.width <= 0 || webpFrame.height <= 0)
+        return;
+
     const uint8_t* dataBytes = reinterpret_cast<const uint8_t*>(webpFrame.fragment.bytes);
     size_t dataSize = webpFrame.fragment.size;
     bool blend = webpFrame.blend_method == WEBP_MUX_BLEND ? true : false;

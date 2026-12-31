@@ -245,7 +245,8 @@ void WebPage::getPlatformEditorState(LocalFrame& frame, EditorState& result) con
 
     auto& postLayoutData = *result.postLayoutData;
     auto& visualData = *result.visualData;
-    visualData.caretRectAtStart = frame.selection().absoluteCaretBounds();
+    // In the view's coordinates, not in those of the frame's contents: input methods show their popups there
+    visualData.caretRectAtStart = frame.view()->contentsToRootView(frame.selection().absoluteCaretBounds());
 
     const VisibleSelection& selection = frame.selection().selection();
     if (selection.isNone())

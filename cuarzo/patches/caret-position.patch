@@ -1,0 +1,31 @@
+diff --git a/Source/WebKit/WebProcess/WebPage/WebPage.cpp b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
+index a2e3dc28..83ac40ca 100644
+--- a/Source/WebKit/WebProcess/WebPage/WebPage.cpp
++++ b/Source/WebKit/WebProcess/WebPage/WebPage.cpp
+@@ -3752,6 +3752,12 @@ void WebPage::pageDidScroll()
+ #endif
+     m_pageScrolledHysteresis.impulse();
+ 
++#if PLATFORM(GTK) || PLATFORM(WPE)
++    // The caret moved in the view, and input methods show their popups next to it
++    if (m_inputMethodState)
++        scheduleFullEditorStateUpdate();
++#endif
++
+     if (RefPtr view = protect(protect(corePage())->mainFrame())->virtualView())
+         send(Messages::WebPageProxy::PageDidScroll(view->scrollOffset()));
+ }
+diff --git a/Source/WebKit/WebProcess/WebPage/glib/WebPageGLib.cpp b/Source/WebKit/WebProcess/WebPage/glib/WebPageGLib.cpp
+index 745436bf..64004dee 100644
+--- a/Source/WebKit/WebProcess/WebPage/glib/WebPageGLib.cpp
++++ b/Source/WebKit/WebProcess/WebPage/glib/WebPageGLib.cpp
+@@ -245,7 +245,8 @@ void WebPage::getPlatformEditorState(LocalFrame& frame, EditorState& result) con
+ 
+     auto& postLayoutData = *result.postLayoutData;
+     auto& visualData = *result.visualData;
+-    visualData.caretRectAtStart = frame.selection().absoluteCaretBounds();
++    // In the view's coordinates, not in those of the frame's contents: input methods show their popups there
++    visualData.caretRectAtStart = frame.view()->contentsToRootView(frame.selection().absoluteCaretBounds());
+ 
+     const VisibleSelection& selection = frame.selection().selection();
+     if (selection.isNone())

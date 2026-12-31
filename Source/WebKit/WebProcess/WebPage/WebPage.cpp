@@ -3752,6 +3752,12 @@ void WebPage::pageDidScroll()
 #endif
     m_pageScrolledHysteresis.impulse();
 
+#if PLATFORM(GTK) || PLATFORM(WPE)
+    // The caret moved in the view, and input methods show their popups next to it
+    if (m_inputMethodState)
+        scheduleFullEditorStateUpdate();
+#endif
+
     if (RefPtr view = protect(protect(corePage())->mainFrame())->virtualView())
         send(Messages::WebPageProxy::PageDidScroll(view->scrollOffset()));
 }
